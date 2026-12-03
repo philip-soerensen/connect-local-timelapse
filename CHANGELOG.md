@@ -45,7 +45,7 @@ were never released.)
   only under `checks` (whether the caller may operate a printer). New option
   `camera_hosts`, an optional allowlist of RTSP camera hosts, which the new
   `egress` entry names (RTSP, ports 554 and 322, from the process).
-- The warning now reads "mostly by Mistral Large 4".
+- The warning now reads "100% vibecoded, mostly by Mistral Large 4".
 
 ## 0.3.2
 
