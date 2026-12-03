@@ -31,7 +31,7 @@ jobs:
       path: .                                        # this folder: module.yaml, go.mod, ui/
       bundle-command: cd ui && npm ci && npm run build
       bundle-output: ui/dist
-      core-ref: main                                 # prusa3d/prusa-connect (public) into .core/
+      core-ref: v0.1.0-beta.2                                 # prusa3d/prusa-connect (public) into .core/
       environment: release                           # builder input: env holding PRUSA_CONNECT_EXTENSION_SIGNING_KEY
     secrets:
       # Named, not inherit: secrets: inherit does not reach a reusable

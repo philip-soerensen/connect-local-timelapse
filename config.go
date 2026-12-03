@@ -14,6 +14,10 @@ type config struct {
 	VideoCRF         int   `json:"video_crf"`
 	KeepPrints       int   `json:"keep_prints"`
 	MaxFrameBytes    int64 `json:"max_frame_bytes"`
+	// CameraHosts is an optional comma-separated allowlist of the RTSP
+	// camera hosts the camera feeds may pull from. Empty allows the host a
+	// person who may operate the camera typed into its section.
+	CameraHosts string `json:"camera_hosts"`
 }
 
 func defaultConfig() config {

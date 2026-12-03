@@ -22,14 +22,15 @@
   <p>On the Timelapse tab:</p>
   <ul>
     <li>pick the printer's <strong>camera</strong> from the dropdown,</li>
-    <li>optionally set its <strong>stream URL</strong> (e.g. <code>rtsp://192.0.2.10/live</code>) — the Connect server pulls the stream itself and records snapshots of it locally,</li>
-    <li>set <strong>snapshot every</strong> (e.g. <code>5s</code>) — how often the server records a snapshot,</li>
+    <li>if it only streams RTSP (such as the Buddy3D camera), set <strong>Picture source</strong> to <strong>RTSP address</strong>, type it (e.g. <code>rtsp://192.0.2.10/live</code>; switch the Buddy3D's local stream on in the Prusa app first) and click <strong>Save picture source</strong> — the module then takes the frames itself with ffmpeg while the printer records. Connect makes no pictures out of an RTSP stream by itself;</li>
+    <li>for any other camera, set <strong>snapshot every</strong> (e.g. <code>5s</code>) — how often Connect records a picture of it,</li>
     <li>set <strong>frame every (s)</strong> and <strong>video fps</strong> — how often frames are captured during a print and the frame rate of the final video,</li>
     <li>click <strong>Save camera</strong>.</li>
   </ul>
   <p class="muted">
-    Cameras that push photos or serve a single snapshot image need no stream URL.
-    No global settings are needed; the camera is configured right here on the tab.
+    Cameras that push photos or serve a single snapshot image need neither the RTSP source nor
+    ffmpeg for pictures. While a print records, the tab warns when no picture arrives, and the RTSP
+    source shows when it took its last frame or why it could not.
   </p>
 
   <h2>3. Print and watch</h2>

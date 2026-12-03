@@ -42,6 +42,9 @@ type publicSource struct {
 	Mode             string `json:"mode"` // always "snapshots"
 	FrameIntervalSec int    `json:"frame_interval_seconds"`
 	VideoFPS         int    `json:"video_fps"`
+	// LastSnapshotAt is when a snapshot of the camera last arrived since the
+	// module started; empty when none has. The routes fill it in.
+	LastSnapshotAt string `json:"last_snapshot_at,omitempty"`
 }
 
 func (s source) public(def config) publicSource {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -27,11 +28,19 @@ const maxServeChunk = 512 << 10
 // 1 MiB the host relays.
 const maxListItems = 500
 
-// mayOperate answers whether the caller of r may perform action on the named
-// object, and writes 403 when not. Deny on any error.
-func (a *app) mayOperate(w http.ResponseWriter, r *http.Request, action, objectType, objectID string) bool {
+// readAction is what the caller of a read route must hold on the printer
+// whose frames or video it asks for: observe, the read action of the device
+// role layer in the authorization vocabulary. It is the manifest's
+// `permissions` entry, not one of its `checks`: this module reads devices as
+// itself, and an action is listed under one key only. access.check answers a
+// question about an action the instance already holds.
+const readAction = "observe"
+
+// canOperate answers whether the caller of r may perform action on the named
+// object, without writing an answer. Deny on any error, and with no access
+// client at all.
+func (a *app) canOperate(r *http.Request, action, objectType, objectID string) bool {
 	if a.access == nil {
-		http.Error(w, `{"error":"no access check available"}`, http.StatusForbidden)
 		return false
 	}
 	decision, err := a.access.Check(r.Context(), accessapi.CheckParams{
@@ -40,11 +49,88 @@ func (a *app) mayOperate(w http.ResponseWriter, r *http.Request, action, objectT
 		ObjectType: objectType,
 		ObjectID:   objectID,
 	})
-	if err != nil || !decision.Allowed {
-		http.Error(w, `{"error":"the caller may not operate this object"}`, http.StatusForbidden)
+	return err == nil && decision.Allowed
+}
+
+// mayOperate answers whether the caller of r may perform action on the named
+// object, and writes 403 when not. Deny on any error.
+func (a *app) mayOperate(w http.ResponseWriter, r *http.Request, action, objectType, objectID string) bool {
+	if a.canOperate(r, action, objectType, objectID) {
+		return true
+	}
+	if a.access == nil {
+		http.Error(w, `{"error":"no access check available"}`, http.StatusForbidden)
 		return false
 	}
-	return true
+	http.Error(w, `{"error":"the caller may not operate this object"}`, http.StatusForbidden)
+	return false
+}
+
+// callerAccess answers, for one request, which printers its caller may see.
+// The answer of each printer is remembered for the life of the request, so a
+// listing asks the host about a printer once rather than once per record.
+//
+// The subject is the principal the host authorized for the request, never an
+// identity header. An empty one is the instance itself, which the access
+// contract defines and which a request that did not come through the host
+// never carries.
+type callerAccess struct {
+	access  *accessapi.Client
+	subject string
+	seen    map[string]bool
+}
+
+// callerAccessFor starts the read decisions of one request.
+func (a *app) callerAccessFor(r *http.Request) *callerAccess {
+	return &callerAccess{
+		access:  a.access,
+		subject: routesapi.PrincipalOf(r),
+		seen:    map[string]bool{},
+	}
+}
+
+// maySee reports whether the caller may read this printer: observe on the
+// device, which every role that reads anything on a printer holds. No access
+// client, no printer, no caller, and any error from the host are all a no.
+//
+// An empty subject is refused rather than asked about: the access contract
+// reads it as the instance itself, which holds observe across the fleet, so
+// asking would turn a request the host did not authorize into the broadest
+// answer there is. The mount resolves a principal before it relays anything,
+// so this never fires on a request that came through the host.
+func (c *callerAccess) maySee(ctx context.Context, printer string) bool {
+	if printer == "" || c.subject == "" {
+		return false
+	}
+	if allowed, asked := c.seen[printer]; asked {
+		return allowed
+	}
+	allowed := false
+	if c.access != nil {
+		decision, err := c.access.Check(ctx, accessapi.CheckParams{
+			Subject:    c.subject,
+			Action:     readAction,
+			ObjectType: "device",
+			ObjectID:   printer,
+		})
+		allowed = err == nil && decision.Allowed
+	}
+	c.seen[printer] = allowed
+	return allowed
+}
+
+// maySeeOr403 answers whether the caller of r may read the named printer, and
+// writes 403 when not. A listing narrowed by ?printer uses this: the question
+// is about a printer the caller named, and a denial there answers the same for
+// an id this server has never held, so it tells the caller nothing it did not
+// already ask about. A route that answers with a stored record instead uses
+// maySee and answers 404, like the record the caller cannot reach.
+func (c *callerAccess) maySeeOr403(w http.ResponseWriter, r *http.Request, printer string) bool {
+	if c.maySee(r.Context(), printer) {
+		return true
+	}
+	http.Error(w, `{"error":"the caller may not see this printer"}`, http.StatusForbidden)
+	return false
 }
 
 // storeOr503 returns the store, or writes 503 and returns nil when
@@ -70,16 +156,21 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 	}
 	mux := http.NewServeMux()
 
+	// The printers' RTSP picture sources (feed.go).
+	a.rtsp.rtspRoutes(mux, func() *accessapi.Client { return a.access })
+
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
 
 	// GET /status is the module's overall state: config summary, ffmpeg
-	// presence and the active recordings.
+	// presence and the active recordings. The recordings are narrowed to the
+	// printers the caller may see, like every other listing here.
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
 		cfg := a.settings.load()
 		_, ffmpegErr := exec.LookPath(ffmpegPath)
+		caller := a.callerAccessFor(r)
 		a.mu.Lock()
 		acts := make([]*activeSession, 0, len(a.active))
 		for _, act := range a.active {
@@ -90,6 +181,9 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 		// in the activeSession copy, so read it back per session.
 		active := map[string]any{}
 		for _, act := range acts {
+			if !caller.maySee(r.Context(), act.sess.Printer) {
+				continue
+			}
 			frames := act.sess.Frames
 			if s := a.getStore(); s != nil {
 				if cur, ok := s.getSession(act.sess.ID); ok {
@@ -114,7 +208,13 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 				if s == nil {
 					return 0
 				}
-				return len(s.listSessions(""))
+				kept := 0
+				for _, sess := range s.listSessions("") {
+					if caller.maySee(r.Context(), sess.Printer) {
+						kept++
+					}
+				}
+				return kept
 			}(),
 			"asked_by": routesapi.PrincipalOf(r),
 		})
@@ -143,21 +243,29 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 		})
 	})
 
-	// GET /sources?printer=<id> is the per-printer camera input.
+	// GET /sources?printer=<id> is the per-printer camera input. A caller that
+	// may not see a printer is not told whether it has one: the named form
+	// answers 403, and the listing leaves it out.
 	mux.HandleFunc("GET /sources", func(w http.ResponseWriter, r *http.Request) {
 		store := a.storeOr503(w)
 		if store == nil {
 			return
 		}
+		caller := a.callerAccessFor(r)
 		def := a.settings.load()
 		out := map[string]any{}
 		if id := r.URL.Query().Get("printer"); id != "" {
+			if !caller.maySeeOr403(w, r, id) {
+				return
+			}
 			if src, ok := store.sourceOf(id); ok {
-				out[id] = src.public(def)
+				out[id] = a.publicSourceOf(src, def)
 			}
 		} else {
 			for id, src := range store.allSources() {
-				out[id] = src.public(def)
+				if caller.maySee(r.Context(), id) {
+					out[id] = a.publicSourceOf(src, def)
+				}
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -209,17 +317,28 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "printer": body.Printer, "source": src.public(a.settings.load())})
 	})
 
-	// GET /timelapses?printer=<id> lists the retained records, newest first.
-	// The list is capped so one answer stays under the 1 MiB the host relays.
+	// GET /timelapses?printer=<id> lists the retained records, newest first,
+	// narrowed to the printers the caller may see. The list is capped so one
+	// answer stays under the 1 MiB the host relays.
 	mux.HandleFunc("GET /timelapses", func(w http.ResponseWriter, r *http.Request) {
 		store := a.storeOr503(w)
 		if store == nil {
 			return
 		}
+		caller := a.callerAccessFor(r)
 		printer := r.URL.Query().Get("printer")
-		items := store.listSessions(printer)
-		if len(items) > maxListItems {
-			items = items[:maxListItems]
+		if printer != "" && !caller.maySeeOr403(w, r, printer) {
+			return
+		}
+		var items []session
+		for _, sess := range store.listSessions(printer) {
+			if !caller.maySee(r.Context(), sess.Printer) {
+				continue
+			}
+			items = append(items, sess)
+			if len(items) == maxListItems {
+				break
+			}
 		}
 		if items == nil {
 			items = []session{}
@@ -232,14 +351,16 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 		_ = json.NewEncoder(w).Encode(map[string]any{"items": out, "asked_by": routesapi.PrincipalOf(r)})
 	})
 
-	// GET /timelapses/{id} is one record.
+	// GET /timelapses/{id} is one record. A record of a printer the caller may
+	// not see answers exactly as one this module does not hold: the same 404,
+	// so guessing an id tells the caller nothing about another printer.
 	mux.HandleFunc("GET /timelapses/{id}", func(w http.ResponseWriter, r *http.Request) {
 		store := a.storeOr503(w)
 		if store == nil {
 			return
 		}
 		sess, ok := store.getSession(r.PathValue("id"))
-		if !ok {
+		if !ok || !a.callerAccessFor(r).maySee(r.Context(), sess.Printer) {
 			http.Error(w, `{"error":"no such timelapse"}`, http.StatusNotFound)
 			return
 		}
@@ -250,7 +371,8 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 	// DELETE /timelapses/{id} removes one record and its files. The host
 	// already requires operate_resource on this module's instance for a
 	// DELETE; on top of that, the caller must be allowed to operate the
-	// record's printer.
+	// record's printer. A record the caller may not operate answers as one this
+	// module does not hold, so a write is no more of a probe than a read is.
 	mux.HandleFunc("DELETE /timelapses/{id}", func(w http.ResponseWriter, r *http.Request) {
 		store := a.storeOr503(w)
 		if store == nil {
@@ -261,7 +383,8 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 			http.Error(w, `{"error":"no such timelapse"}`, http.StatusNotFound)
 			return
 		}
-		if !a.mayOperate(w, r, "operate", "device", sess.Printer) {
+		if !a.canOperate(r, "operate", "device", sess.Printer) {
+			http.Error(w, `{"error":"no such timelapse"}`, http.StatusNotFound)
 			return
 		}
 		if sess.State == "recording" {
@@ -276,14 +399,16 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "id": sess.ID})
 	})
 
-	// GET /timelapses/{id}/video serves the assembled MP4 in ranged chunks.
+	// GET /timelapses/{id}/video serves the assembled MP4 in ranged chunks, to
+	// a caller that may see the printer it was recorded on. A caller who may
+	// not is told what a record with no video is told.
 	mux.HandleFunc("GET /timelapses/{id}/video", func(w http.ResponseWriter, r *http.Request) {
 		store := a.storeOr503(w)
 		if store == nil {
 			return
 		}
 		sess, ok := store.getSession(r.PathValue("id"))
-		if !ok || sess.VideoBytes <= 0 {
+		if !ok || !a.callerAccessFor(r).maySee(r.Context(), sess.Printer) || sess.VideoBytes <= 0 {
 			http.Error(w, `{"error":"no video for this timelapse"}`, http.StatusNotFound)
 			return
 		}
@@ -295,13 +420,20 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 		serveFileRanged(w, r, filepath.Join(dir, videoFile), "video/mp4")
 	})
 
-	// GET /timelapses/{id}/frames/{name} serves one saved frame JPEG.
+	// GET /timelapses/{id}/frames/{name} serves one saved frame JPEG, to a
+	// caller that may see the printer the frame was recorded on, and answers
+	// as a record this module does not hold when it may not.
 	mux.HandleFunc("GET /timelapses/{id}/frames/{name}", func(w http.ResponseWriter, r *http.Request) {
 		store := a.storeOr503(w)
 		if store == nil {
 			return
 		}
-		p, err := store.framePath(r.PathValue("id"), r.PathValue("name"))
+		sess, ok := store.getSession(r.PathValue("id"))
+		if !ok || !a.callerAccessFor(r).maySee(r.Context(), sess.Printer) {
+			http.Error(w, `{"error":"no such timelapse"}`, http.StatusNotFound)
+			return
+		}
+		p, err := store.framePath(sess.ID, r.PathValue("name"))
 		if err != nil {
 			http.Error(w, `{"error":"bad name"}`, http.StatusBadRequest)
 			return
@@ -310,6 +442,16 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 	})
 
 	return mux
+}
+
+// publicSourceOf is one printer's source as GET /sources answers it, with
+// when its camera's last snapshot arrived.
+func (a *app) publicSourceOf(src source, def config) publicSource {
+	p := src.public(def)
+	if t, ok := a.lastSnapshotOf(src.Camera); ok {
+		p.LastSnapshotAt = t.UTC().Format(time.RFC3339)
+	}
+	return p
 }
 
 // sessionJSON is the API shape of one session record.
@@ -393,12 +535,18 @@ func serveFileRanged(w http.ResponseWriter, r *http.Request, path, contentType s
 					}
 				}
 			case e != "":
-				// suffix range: bytes=-N, the last N bytes
-				if v, err := strconv.ParseInt(e, 10, 64); err == nil && v > 0 {
-					if v > size {
-						v = size
+				// suffix range: bytes=-N, the last N bytes. A suffix of zero
+				// selects nothing, which RFC 9110 makes unsatisfiable rather
+				// than malformed: 416, not the whole file.
+				if v, err := strconv.ParseInt(e, 10, 64); err == nil && v >= 0 {
+					switch {
+					case v == 0:
+						unsatisfiable = true
+					case v > size:
+						ns, ne, valid = 0, size-1, true
+					default:
+						ns, ne, valid = size-v, size-1, true
 					}
-					ns, ne, valid = size-v, size-1, true
 				}
 			}
 			if valid {
@@ -442,8 +590,12 @@ func serveFileRanged(w http.ResponseWriter, r *http.Request, path, contentType s
 		return
 	}
 	buf := make([]byte, length)
-	if _, err := f.ReadAt(buf, start); err != nil && err != io.EOF {
+	n, err := f.ReadAt(buf, start)
+	if err != nil && err != io.EOF {
 		return // the recorder drops a short write and the host refuses it
 	}
-	_, _ = w.Write(buf)
+	// A file truncated between the stat and the read is answered with the bytes
+	// that are there, never with the tail of the buffer zero-padded to the
+	// length the header already promised.
+	_, _ = w.Write(buf[:n])
 }
