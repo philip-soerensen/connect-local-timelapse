@@ -2,26 +2,25 @@
 
 ## 0.4.2
 
-(0.4.0 and 0.4.1 were local test builds and were never released. 0.4.0 offered a camera type and needed `operate`.)
-
 Cameras that only stream RTSP, such as the Buddy3D camera, give frames again,
-and the module says when a camera gives none. Includes every fix of 0.3.2 (the
-0.3.1 review).
+and the module says when a camera gives none. Includes every change of 0.3.2,
+which was not released on its own. (0.4.0 and 0.4.1 were local test builds and
+were never released.)
 
-- **RTSP picture source.** Connect makes no pictures out of an RTSP stream:
-  a camera's `stream_url` only feeds the live view, so a Buddy3D camera had no
-  stills, no `camera.snapshot.captured` events and an empty timelapse. 0.3.1
-  and 0.3.2 said the opposite ("the server pulls the stream and records
-  snapshots"); that was wrong and is corrected in the tab, the guide, the
-  README and GUIDE.md. On the Timelapse tab a printer's **Picture source** is
-  now either Connect's pictures of its camera (as before) or an **RTSP
-  address**: the module pulls one frame per frame interval from it with the
-  server's ffmpeg, **only while the printer records**, and saves it straight
-  into the recording. Nothing is handed to Connect, so taking frames needs no
-  permission on the printer or the camera.
+- **RTSP cameras work again.** 0.1.x pulled frames from a camera's RTSP stream
+  itself. 0.3.1 stopped doing that and copied only the pictures Connect
+  records, expecting Connect to make them from the stream. Connect does not:
+  a camera's `stream_url` only feeds the live view, so an RTSP-only camera had
+  no pictures and its timelapses came out empty. On the Timelapse tab a
+  printer's **Picture source** is now either Connect's pictures of its camera
+  or an **RTSP address**: the module takes one frame per frame interval from it
+  with the server's ffmpeg, **only while the printer records**, and saves it
+  straight into the recording. Nothing is handed to Connect, so taking frames
+  needs no permission on the printer or the camera.
 - The address is typed on the tab and kept in `rtsp-sources.json` in the
   module's data directory, so a password is never read back from the server's
   masked camera settings; a password sent back as `xxxxx` keeps the stored one.
+  Unlike 0.1.x, no `rtsp_hosts` setting has to be filled in first.
 - **A camera that refuses the login is not asked again** until new
   credentials are saved (some cameras lock the account after failed logins).
   Other failures back off from the interval up to 5 minutes. Passwords are
@@ -29,29 +28,28 @@ and the module says when a camera gives none. Includes every fix of 0.3.2 (the
 - **Routes** `GET /rtsp-sources`, `GET/POST/DELETE /rtsp-sources/{printer}`.
   They ask access.check about the caller on the printer: observe to read,
   operate to change. With no access client or any error the answer is no.
-- **Warning on the tab** while a print records and no picture of its camera
-  has arrived for three frame intervals (at least a minute). `GET /sources`
-  carries `last_snapshot_at`. A print that ends with no frames names the two
-  causes (no `snapshot_every`, or an RTSP-only camera without an RTSP source).
 - **The picture source panel shows the source in use** at all times, and says
-  "Not saved yet" while a choice on it differs from what is saved, so an
-  unsaved click on the radio buttons is not mistaken for the active source.
+  "Not saved yet" while a choice on it differs from what is saved.
 - **A snapshot Connect announces again is skipped.** While a camera sends no
   new picture, Connect announces the same stored still again at every
-  `snapshot_every`; 0.3.x saved each copy, filling a timelapse with one frozen
-  frame. The tab's "no picture" warning counts only new pictures too.
+  `snapshot_every`; earlier versions saved each copy, filling a timelapse with
+  one frozen frame.
+- **Warning on the tab** while a print records and no new picture of its
+  camera has arrived for three frame intervals (at least a minute).
+  `GET /sources` carries `last_snapshot_at`. A print that ends with no frames
+  names the two causes (no `snapshot_every`, or an RTSP-only camera without an
+  RTSP source).
 - The tab no longer edits a camera's `stream_url`; it still sets
   `snapshot_every` when the picture source is Connect's pictures.
 - **Manifest**: permissions stay `observe` and `read_storage`; `operate` is
   only under `checks` (whether the caller may operate a printer). New option
   `camera_hosts`, an optional allowlist of RTSP camera hosts, which the new
-  `egress` entry names (RTSP, ports 554 and 322, from the process). The module
-  now makes outbound connections, but only to an RTSP picture source a person
-  who may operate the printer set.
+  `egress` entry names (RTSP, ports 554 and 322, from the process).
+- The warning now reads "mostly by Mistral Large 4".
 
 ## 0.3.2
 
-Fixes the findings of the 0.3.1 review.
+Access checks on every read route, and fixes. Not released on its own; included in 0.4.2.
 
 - **The read routes now check their caller.** `GET /timelapses`,
   `GET /timelapses/{id}`, `GET /timelapses/{id}/video`,
@@ -88,14 +86,9 @@ Fixes the findings of the 0.3.1 review.
     `checks:` is for an action a module only asks about and never takes.
 - **The browser half names every address it fetches.** The Timelapse tab calls
   its own mount inline, `fetch(\`${mount}/settings\`)` and so on, instead of a
-  computed variable, so a release review reads the target without running the
-  bundle. The 0.3.1 findings on
-  `timelapse-tab.svelte:85`, `:215` and `:222` were that the address was held
-  in a variable, not a connection to a third party. No `egress` entry is
-  declared and none would be true: `egress` describes connections outside
-  Prusa Connect, and the tab reaches its own mount on the origin that served
-  it. If the check needs the namespace as a literal before it can resolve the
-  address, say so in review and the mount will be inlined.
+  computed variable, so the target can be read in the source and in the built
+  bundle. The tab reaches only its own mount on the origin that served it, so
+  no `egress` entry is declared for it.
 - Two `Range` defects in the shared file server: `bytes=-0` selects nothing and
   is now answered 416 instead of serving the whole file, and a file truncated
   between the stat and the read is now answered with the bytes that are there

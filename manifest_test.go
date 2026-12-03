@@ -10,7 +10,7 @@ import (
 )
 
 // TestManifestParses runs the host's own manifest parser over module.yaml, so
-// a manifest the host would refuse fails the build instead of the review.
+// a manifest the host would refuse fails the build instead of at install.
 func TestManifestParses(t *testing.T) {
 	raw, err := os.ReadFile("module.yaml")
 	if err != nil {

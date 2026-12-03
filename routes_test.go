@@ -299,7 +299,7 @@ func (f *readFixture) doMethod(t *testing.T, method, target, principal string) *
 	return rec
 }
 
-// TestReadRoutesAskObserveForTheCaller is the review's finding: every read
+// TestReadRoutesAskObserveForTheCaller pins the access rule: every read
 // route asks access.check about the caller and the record's printer, a
 // listing leaves out the printers the caller may not see, and a route that
 // names one answers as if the record were not here.

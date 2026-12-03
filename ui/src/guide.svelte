@@ -7,7 +7,7 @@
   <h1>Timelapse — how to use</h1>
 
   <blockquote class="warn">
-    <strong>Warning: This project was 100% vibecoded by Mistral Large 4.</strong> I have done my
+    <strong>Warning: This project was 100% vibecoded mostly by Mistral Large 4.</strong> I have done my
     best to check that everything works and behaves as intended, but consider this potential AI
     slop. There may be bugs.
   </blockquote>

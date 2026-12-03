@@ -81,8 +81,8 @@
 
   // Each call is fetched on its own: one failing route (e.g. the module is
   // still starting) must not blank the camera list. Every address is written
-  // where it is fetched, `${mount}/...`, so a release review reads the target
-  // without running anything: the tab talks to this module's own mount on the
+  // where it is fetched, `${mount}/...`, so the target can be read without
+  // running anything: the tab talks to this module's own mount on the
   // server that served the page and to no other host, so it declares no
   // egress. readJSON is what each answer is read through.
   const readJSON = async (r: Response) => {
