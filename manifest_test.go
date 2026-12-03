@@ -54,6 +54,16 @@ func TestManifestParses(t *testing.T) {
 	} else {
 		t.Logf("device_tab: %+v", m.UI.Contributes.Sections[manifest.SlotDeviceTab][0])
 	}
+	// Taking frames must not depend on operate: no camera type (which would
+	// need camera.accept, and so operate) and operate only under checks.
+	if len(m.CameraTypes) != 0 {
+		t.Errorf("camera_types %+v, want none", m.CameraTypes)
+	}
+	for _, p := range m.Permissions {
+		if p == "operate" {
+			t.Error("permissions names operate; the module never operates anything")
+		}
+	}
 	// Pin the pages entry to the host.register.page('guide', ...) call in
 	// ui/src/index.ts: a dropped pages block would parse fine but the host
 	// would drop the module whole at runtime for the undeclared registration.

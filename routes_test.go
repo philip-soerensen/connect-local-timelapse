@@ -1,6 +1,9 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,6 +12,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/prusa3d/prusa-connect/sdk/accessapi"
+	"github.com/prusa3d/prusa-connect/sdk/routesapi"
+	"github.com/prusa3d/prusa-connect/sdk/wirerpc"
 )
 
 // serve writes one request through serveFileRanged and returns the recorder.
@@ -96,6 +103,16 @@ func TestServeFileRanged(t *testing.T) {
 	if rec.Code != http.StatusNotFound {
 		t.Errorf("missing file: code %d, want 404", rec.Code)
 	}
+	// A suffix of zero selects nothing: 416, not the whole file (RFC 9110).
+	rec = serve(t, small, "bytes=-0")
+	if rec.Code != http.StatusRequestedRangeNotSatisfiable {
+		t.Errorf("suffix -0: code %d, want 416", rec.Code)
+	}
+	// A suffix longer than the file is the whole file, not an error.
+	rec = serve(t, small, "bytes=-100000")
+	if rec.Code != http.StatusPartialContent || rec.Body.Len() != 1000 {
+		t.Errorf("suffix -100000: code %d len %d, want 206 and the whole file", rec.Code, rec.Body.Len())
+	}
 }
 
 func TestServeChunkBound(t *testing.T) {
@@ -129,6 +146,9 @@ func TestStatusCountsFramesFromStore(t *testing.T) {
 	a.dataDir = dir
 	a.store = st
 	a.cfgMu.Unlock()
+	// /status lists the recordings of the printers the caller may see, so the
+	// host has to answer yes for this one for the line to be there at all.
+	a.access = accessapi.NewClient(&fakeAccess{allowed: map[string]bool{"printer-1": true}})
 
 	sess, err := st.addSession("printer-1", "job-1", "print", "", time.Now())
 	if err != nil {
@@ -144,7 +164,7 @@ func TestStatusCountsFramesFromStore(t *testing.T) {
 	a.mu.Unlock()
 
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/status", nil)
+	req := moduleRequest(t, http.MethodGet, "/status", "user:ada")
 	a.routes(nil).ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status code %d body %s", rec.Code, rec.Body.String())
@@ -152,5 +172,356 @@ func TestStatusCountsFramesFromStore(t *testing.T) {
 	body := rec.Body.String()
 	if !strings.Contains(body, `"frames":3`) {
 		t.Errorf("status does not report the 3 saved frames: %s", body)
+	}
+}
+
+// fakeAccess is the host's access.check in a test: a printer in allowed is one
+// the caller may observe, a printer in operates is one it may operate, and
+// every other question is answered no. It keeps the questions so a test can
+// assert what the routes asked.
+type fakeAccess struct {
+	allowed  map[string]bool
+	operates map[string]bool
+	asked    []accessapi.CheckParams
+}
+
+var _ accessapi.Caller = (*fakeAccess)(nil)
+
+func (f *fakeAccess) Call(_ context.Context, method wirerpc.Method, params any) (json.RawMessage, error) {
+	if method != accessapi.MethodCheck {
+		return nil, fmt.Errorf("unexpected method %q", method)
+	}
+	check, ok := params.(accessapi.CheckParams)
+	if !ok {
+		return nil, fmt.Errorf("unexpected params %T", params)
+	}
+	f.asked = append(f.asked, check)
+	allowed := false
+	switch check.Action {
+	case readAction:
+		allowed = f.allowed[check.ObjectID]
+	case "operate":
+		allowed = f.operates[check.ObjectID]
+	}
+	return json.Marshal(accessapi.Decision{Allowed: allowed})
+}
+
+// moduleRequest builds the request the host relays: the principal travels on
+// the context, where the access check and the log line read it.
+func moduleRequest(t *testing.T, method, target, principal string) *http.Request {
+	t.Helper()
+	// The host relays the path and the query apart; since SDK 0.1.0-beta.2
+	// Request.HTTP no longer reads a ? in Path as the start of a query.
+	path, query, _ := strings.Cut(target, "?")
+	r, err := routesapi.Request{Method: method, Path: path, Query: query, Principal: principal}.HTTP(context.Background())
+	if err != nil {
+		t.Fatalf("build %s %s: %v", method, target, err)
+	}
+	return r
+}
+
+// readFixture is one configured module with finished recordings, each holding
+// a frame and a video on disk, so the read routes have something to serve and
+// something to withhold.
+type readFixture struct {
+	dir      string
+	store    *store
+	app      *app
+	access   *fakeAccess
+	sessions map[string][]session // printer -> its records, oldest first
+}
+
+// newReadFixture builds one finished recording per printer named, so naming a
+// printer twice gives it two records. The count matters: a listing must ask
+// about a printer once however many records it holds, and a fixture with one
+// record per printer would pass that assertion without a memo.
+func newReadFixture(t *testing.T, printers ...string) *readFixture {
+	t.Helper()
+	dir := t.TempDir()
+	a := newApp()
+	a.settings.held.Store(defaultConfig())
+	st := newStore(dir)
+	a.cfgMu.Lock()
+	a.dataDir = dir
+	a.store = st
+	a.cfgMu.Unlock()
+
+	f := &readFixture{
+		dir:      dir,
+		store:    st,
+		app:      a,
+		access:   &fakeAccess{allowed: map[string]bool{}, operates: map[string]bool{}},
+		sessions: map[string][]session{},
+	}
+	for i, printer := range printers {
+		f.addRecord(t, printer, i)
+	}
+	a.access = accessapi.NewClient(f.access)
+	return f
+}
+
+// addRecord appends one finished recording for a printer, with a frame and a
+// video on disk.
+func (f *readFixture) addRecord(t *testing.T, printer string, seq int) session {
+	t.Helper()
+	sess, err := f.store.addSession(printer, "job-"+printer+"-"+strconv.Itoa(seq), "print on "+printer, "", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	frames := filepath.Join(f.dir, sessionsDir, sess.ID, framesDir)
+	if err := os.WriteFile(filepath.Join(frames, "000000001.jpg"), []byte{0xFF, 0xD8, 0xFF, 0xD9}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.dir, sessionsDir, sess.ID, videoFile), []byte("mp4"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sess.State, sess.Frames, sess.VideoBytes = "done", 1, 3
+	if err := f.store.updateSession(sess); err != nil {
+		t.Fatal(err)
+	}
+	f.sessions[printer] = append(f.sessions[printer], sess)
+	return sess
+}
+
+// do serves one GET the host would relay for principal.
+func (f *readFixture) do(t *testing.T, target, principal string) *httptest.ResponseRecorder {
+	t.Helper()
+	return f.doMethod(t, http.MethodGet, target, principal)
+}
+
+// doMethod serves one request as the host would relay it. A test of a route
+// other than a GET has to say so: the method is part of what ServeMux matches,
+// and a GET sent to a DELETE pattern reaches the read route of the same path.
+func (f *readFixture) doMethod(t *testing.T, method, target, principal string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	f.app.routes(nil).ServeHTTP(rec, moduleRequest(t, method, target, principal))
+	return rec
+}
+
+// TestReadRoutesAskObserveForTheCaller is the review's finding: every read
+// route asks access.check about the caller and the record's printer, a
+// listing leaves out the printers the caller may not see, and a route that
+// names one answers as if the record were not here.
+func TestReadRoutesAskObserveForTheCaller(t *testing.T) {
+	// printer-a holds two records on purpose: the question count below is
+	// only meaningful when a printer has more than one.
+	f := newReadFixture(t, "printer-a", "printer-a", "printer-b")
+	f.access.allowed["printer-a"] = true
+	mine, alsoMine, theirs := f.sessions["printer-a"][0], f.sessions["printer-a"][1], f.sessions["printer-b"][0]
+
+	// The listing holds both of the caller's records and neither of the other
+	// printer's.
+	rec := f.do(t, "/timelapses", "user:ada")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list code %d body %s", rec.Code, rec.Body.String())
+	}
+	var listed struct {
+		Items []struct {
+			ID      string `json:"id"`
+			Printer string `json:"printer"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listed); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, item := range listed.Items {
+		got[item.ID] = true
+		if item.Printer != "printer-a" {
+			t.Errorf("the listing holds %s of %s, which the caller may not see", item.ID, item.Printer)
+		}
+	}
+	if len(got) != 2 || !got[mine.ID] || !got[alsoMine.ID] {
+		t.Errorf("the listing holds %v, want both records of printer-a", got)
+	}
+	// One question per printer, not one per record: three records, two
+	// printers, two questions, and the second record of a printer costs none.
+	if len(f.access.asked) != 2 {
+		t.Errorf("%d questions for a listing of two printers and three records: %+v", len(f.access.asked), f.access.asked)
+	}
+
+	// The listings narrowed by ?printer refuse a printer the caller may not
+	// see: the answer does not depend on whether the printer exists.
+	for _, target := range []string{"/timelapses?printer=printer-b", "/sources?printer=printer-b"} {
+		if rec := f.do(t, target, "user:ada"); rec.Code != http.StatusForbidden {
+			t.Errorf("%s: code %d, want 403", target, rec.Code)
+		}
+	}
+
+	// The routes that answer with a record deny it exactly as they deny an id
+	// this module never held, so no id probe says whether a record exists.
+	for _, target := range []string{
+		"/timelapses/" + theirs.ID,
+		"/timelapses/" + theirs.ID + "/video",
+		"/timelapses/" + theirs.ID + "/frames/000000001.jpg",
+	} {
+		denied := f.do(t, target, "user:ada")
+		unknown := f.do(t, strings.Replace(target, theirs.ID, "999999_nosuchjob", 1), "user:ada")
+		if denied.Code != http.StatusNotFound || unknown.Code != denied.Code || denied.Body.String() != unknown.Body.String() {
+			t.Errorf("%s: denied answers %d %q, unknown answers %d %q, want the same 404",
+				target, denied.Code, denied.Body.String(), unknown.Code, unknown.Body.String())
+		}
+	}
+
+	// Every question named the caller and observe on a device, never the
+	// module's own subject and never an action it may not ask about.
+	for _, q := range f.access.asked {
+		if q.Subject != "user:ada" || q.Action != readAction || q.ObjectType != "device" {
+			t.Errorf("asked %+v, want observe on a device for user:ada", q)
+		}
+	}
+
+	// The caller's own record is served: the video whole while it fits one
+	// answer, the frame as a JPEG.
+	if rec := f.do(t, "/timelapses/"+mine.ID+"/video", "user:ada"); rec.Code != http.StatusOK || rec.Body.String() != "mp4" {
+		t.Errorf("own video: code %d body %q", rec.Code, rec.Body.String())
+	}
+	if rec := f.do(t, "/timelapses/"+mine.ID+"/frames/000000001.jpg", "user:ada"); rec.Code != http.StatusOK || rec.Body.Len() != 4 {
+		t.Errorf("own frame: code %d len %d", rec.Code, rec.Body.Len())
+	}
+}
+
+// TestReadListingsLeaveOutOtherPrinters covers the two listings that name no
+// printer: /sources and /status answer only for the printers the caller may
+// see.
+func TestReadListingsLeaveOutOtherPrinters(t *testing.T) {
+	f := newReadFixture(t, "printer-a", "printer-b")
+	f.access.allowed["printer-a"] = true
+	for _, printer := range []string{"printer-a", "printer-b"} {
+		if err := f.app.setSource(context.Background(), printer, source{Camera: "cam-" + printer}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Both printers are recording, so /status has a line per printer to narrow.
+	for printer, records := range f.sessions {
+		sess := records[len(records)-1]
+		sess.State = "recording"
+		if err := f.app.getStore().updateSession(sess); err != nil {
+			t.Fatal(err)
+		}
+		f.app.mu.Lock()
+		f.app.active[printer] = &activeSession{sess: sess}
+		f.app.mu.Unlock()
+	}
+
+	rec := f.do(t, "/sources", "user:ada")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/sources code %d body %s", rec.Code, rec.Body.String())
+	}
+	if body := rec.Body.String(); strings.Contains(body, "printer-b") || !strings.Contains(body, "printer-a") {
+		t.Errorf("/sources leaks another printer or loses the caller's: %s", body)
+	}
+
+	rec = f.do(t, "/status", "user:ada")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/status code %d body %s", rec.Code, rec.Body.String())
+	}
+	var status struct {
+		Recording map[string]any `json:"recording"`
+		Kept      int            `json:"sessions_kept"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if _, leaked := status.Recording["printer-b"]; leaked {
+		t.Errorf("/status names another printer's recording: %+v", status.Recording)
+	}
+	if _, ok := status.Recording["printer-a"]; !ok {
+		t.Errorf("/status drops the caller's own recording: %+v", status.Recording)
+	}
+	if status.Kept != 1 {
+		t.Errorf("sessions_kept %d, want the caller's 1", status.Kept)
+	}
+}
+
+// TestDeleteLeavesNoProbeAsking: DELETE answers 404 for a record of a printer
+// the caller may not operate, exactly as for an id this module does not hold,
+// so a delete attempt is no more of a probe than a read is.
+func TestDeleteLeavesNoProbeAsking(t *testing.T) {
+	f := newReadFixture(t, "printer-a", "printer-b")
+	f.access.allowed["printer-a"] = true // observe only, never operate
+	theirs := f.sessions["printer-b"][0]
+
+	denied := f.doMethod(t, http.MethodDelete, "/timelapses/"+theirs.ID, "user:ada")
+	unknown := f.doMethod(t, http.MethodDelete, "/timelapses/999999_nosuchjob", "user:ada")
+	if denied.Code != http.StatusNotFound || denied.Code != unknown.Code || denied.Body.String() != unknown.Body.String() {
+		t.Errorf("deleting another printer's record answers %d %q, an unknown id %d %q, want the same 404",
+			denied.Code, denied.Body.String(), unknown.Code, unknown.Body.String())
+	}
+	// A delete the caller may perform still works, so the refusal above is the
+	// permission and not a broken route.
+	f.access.operates["printer-b"] = true
+	if rec := f.doMethod(t, http.MethodDelete, "/timelapses/"+theirs.ID, "user:ada"); rec.Code != http.StatusOK {
+		t.Errorf("deleting the caller's own record: code %d body %s", rec.Code, rec.Body.String())
+	}
+	if _, ok := f.app.getStore().getSession(theirs.ID); ok {
+		t.Error("an allowed delete did not remove the record")
+	}
+}
+
+// TestReadRoutesDenyWithoutAccessClient: a module that cannot ask the host who
+// is calling serves no records rather than every record.
+func TestReadRoutesDenyWithoutAccessClient(t *testing.T) {
+	f := newReadFixture(t, "printer-a")
+	f.app.access = nil
+	if err := f.app.setSource(context.Background(), "printer-a", source{Camera: "cam-a"}); err != nil {
+		t.Fatal(err)
+	}
+	sess := f.sessions["printer-a"][0]
+
+	// A record answers as one that is not here, and a listing named by
+	// ?printer answers 403, exactly as when the host says no.
+	for _, target := range []string{
+		"/timelapses/" + sess.ID,
+		"/timelapses/" + sess.ID + "/video",
+		"/timelapses/" + sess.ID + "/frames/000000001.jpg",
+	} {
+		if rec := f.do(t, target, "user:ada"); rec.Code != http.StatusNotFound {
+			t.Errorf("%s: code %d, want 404", target, rec.Code)
+		}
+	}
+	for _, target := range []string{"/sources?printer=printer-a", "/timelapses?printer=printer-a"} {
+		if rec := f.do(t, target, "user:ada"); rec.Code != http.StatusForbidden {
+			t.Errorf("%s: code %d, want 403", target, rec.Code)
+		}
+	}
+
+	// The listings answer for no printer at all, not for every printer.
+	if rec := f.do(t, "/timelapses", "user:ada"); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"items":[]`) {
+		t.Errorf("the listing answers %d %s, want no records", rec.Code, rec.Body.String())
+	}
+	if rec := f.do(t, "/sources", "user:ada"); rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "cam-a") {
+		t.Errorf("the source listing answers %d %s, want no source", rec.Code, rec.Body.String())
+	}
+	var status struct {
+		Recording map[string]any `json:"recording"`
+		Kept      int            `json:"sessions_kept"`
+	}
+	rec := f.do(t, "/status", "user:ada")
+	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if len(status.Recording) != 0 || status.Kept != 0 {
+		t.Errorf("/status answers %s, want no printer and no kept record", rec.Body.String())
+	}
+}
+
+// TestReadRoutesDenyWithoutCaller: a request the host did not authorize is
+// never treated as the module asking about itself, which holds observe across
+// the fleet.
+func TestReadRoutesDenyWithoutCaller(t *testing.T) {
+	f := newReadFixture(t, "printer-a")
+	f.access.allowed["printer-a"] = true
+	sess := f.sessions["printer-a"][0]
+
+	if rec := f.do(t, "/timelapses/"+sess.ID, ""); rec.Code != http.StatusNotFound {
+		t.Errorf("a record for no caller: code %d, want 404", rec.Code)
+	}
+	if rec := f.do(t, "/timelapses", ""); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"items":[]`) {
+		t.Errorf("the listing for no caller answers %d %s, want no records", rec.Code, rec.Body.String())
+	}
+	if len(f.access.asked) != 0 {
+		t.Errorf("asked the host %+v about a request with no caller", f.access.asked)
 	}
 }

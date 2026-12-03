@@ -1,5 +1,6 @@
 <script lang="ts">
   import { heldHost } from './host';
+  import RtspSource from './rtsp-source.svelte';
 
   // The Timelapse tab on a printer's page. A device-tab is handed the device
   // id and nothing else.
@@ -54,12 +55,12 @@
     mode: string;
     frame_interval_seconds: number;
     video_fps: number;
+    last_snapshot_at?: string;
   }
   interface Camera {
     name: string;
     type: string;
     version?: string;
-    streamUrl: string;
     snapEvery: string;
   }
 
@@ -73,30 +74,31 @@
   let videoFps = $state(24);
   let cameras = $state<Camera[]>([]);
   let camName = $state('');
-  let streamUrl = $state('');
   let snapEvery = $state('5s');
   let error = $state('');
   let actionError = $state('');
   const shownError = $derived(actionError || error);
 
   // Each call is fetched on its own: one failing route (e.g. the module is
-  // still starting) must not blank the camera list.
-  const getJSON = async (url: string) => {
-    const r = await fetch(url);
+  // still starting) must not blank the camera list. Every address is written
+  // where it is fetched, `${mount}/...`, so a release review reads the target
+  // without running anything: the tab talks to this module's own mount on the
+  // server that served the page and to no other host, so it declares no
+  // egress. readJSON is what each answer is read through.
+  const readJSON = async (r: Response) => {
     if (!r.ok) throw new Error(`${r.status}: ${(await r.text()).slice(0, 200)}`);
     return r.json();
   };
 
   async function load() {
     const firstError: string[] = [];
-    const [s, st, tl, src] = await Promise.all(
-      [
-        getJSON(`${mount}/settings`),
-        getJSON(`${mount}/status`),
-        getJSON(`${mount}/timelapses?printer=${encodeURIComponent(deviceId)}`),
-        getJSON(`${mount}/sources?printer=${encodeURIComponent(deviceId)}`),
-      ].map((p) => p.catch((e) => (firstError.push(String(e)), null))),
-    );
+    const failed = (e: unknown) => (firstError.push(String(e)), null);
+    const [s, st, tl, src] = await Promise.all([
+      fetch(`${mount}/settings`).then(readJSON).catch(failed),
+      fetch(`${mount}/status`).then(readJSON).catch(failed),
+      fetch(`${mount}/timelapses?printer=${encodeURIComponent(deviceId)}`).then(readJSON).catch(failed),
+      fetch(`${mount}/sources?printer=${encodeURIComponent(deviceId)}`).then(readJSON).catch(failed),
+    ]);
     // The cameras registered on this instance for the printer, and their
     // settings (stream URL, snapshot cadence, version for the write), via
     // the host client (modules cannot list cameras over the wire).
@@ -126,7 +128,6 @@
         name: c.name,
         type: c.type ?? 'generic',
         version: cs?.version,
-        streamUrl: typeof cs?.config?.stream_url === 'string' ? cs.config.stream_url : '',
         snapEvery: typeof cs?.config?.snapshot_every === 'string' ? cs.config.snapshot_every : '5s',
       };
     });
@@ -140,7 +141,6 @@
       }
       const cur = cameras.find((c) => c.name === camName);
       if (cur) {
-        streamUrl = cur.streamUrl;
         snapEvery = cur.snapEvery;
       }
       frameInterval = source?.frame_interval_seconds || defaults.frame_interval_seconds;
@@ -159,24 +159,23 @@
     camName = name;
     const c = cameras.find((x) => x.name === name);
     if (c) {
-      streamUrl = c.streamUrl;
       snapEvery = c.snapEvery;
     }
   }
 
-  // The camera's stream URL and snapshot cadence are written through the
-  // host's own camera API (the signed-in operator may configure cameras), so
-  // the Connect server itself pulls the stream and records the snapshots the
-  // module then captures. The module process never dials out.
+  // The camera's snapshot cadence is written through the host's camera API
+  // (the signed-in person must be allowed to configure cameras), so Connect
+  // records the pictures this module copies. Its stream is left alone:
+  // Connect makes no pictures out of an RTSP stream, which is what the RTSP
+  // picture source is for. With that source the camera's settings are not
+  // touched at all.
   async function saveCameraSettings() {
     const cam = cameras.find((c) => c.name === camName);
-    if (!cam) return;
+    if (!cam || usingRtsp) return;
     const cs = (await hostClient().listCameraSettings({}, hostSignal())).items?.find((x: any) => x.name === camName);
     const config: Record<string, string> = { ...(cs?.config ?? {}) };
     config.printer = deviceId;
-    config.snapshot_storage = 'local';
-    if (streamUrl.trim()) config.stream_url = streamUrl.trim();
-    else delete config.stream_url;
+    if (!config.snapshot_storage) config.snapshot_storage = 'local';
     if (snapEvery.trim()) config.snapshot_every = snapEvery.trim();
     const header: Record<string, string> = cs?.version ? { 'If-Match': `"${cs.version}"` } : { 'If-None-Match': '*' };
     await hostClient().putCamera(
@@ -206,20 +205,25 @@
 
   // The video route answers ranged chunks of at most 512 KiB, so a plain
   // <a download> would get 416 on a big file: fetch the chunks and join them.
+  // The address is written at both calls, `${mount}/timelapses/<id>/video`,
+  // for the same reason the reads above name theirs.
   let downloading = $state<string | null>(null);
   async function download(t: Timelapse) {
     if (!t.video_url || downloading) return;
     downloading = t.id;
     try {
-      const url = `${mount}${t.video_url}`;
-      const first = await fetch(url, { headers: { Range: 'bytes=0-0' } });
+      const first = await fetch(`${mount}/timelapses/${encodeURIComponent(t.id)}/video`, {
+        headers: { Range: 'bytes=0-0' },
+      });
       if (first.status !== 206) throw new Error(`unexpected status ${first.status}`);
       const total = Number((first.headers.get('content-range') ?? '').split('/')[1]);
       if (!total) throw new Error('the server sent no size');
       const parts: BlobPart[] = [await first.blob()];
       let off = 1;
       while (off < total) {
-        const r = await fetch(url, { headers: { Range: `bytes=${off}-${off + 524287}` } });
+        const r = await fetch(`${mount}/timelapses/${encodeURIComponent(t.id)}/video`, {
+          headers: { Range: `bytes=${off}-${off + 524287}` },
+        });
         if (r.status !== 206) throw new Error(`chunk at ${off}: status ${r.status}`);
         parts.push(await r.blob());
         const end = Number((r.headers.get('content-range') ?? '').split(' ')[1]?.split('-')[1]?.split('/')[0]);
@@ -256,6 +260,17 @@
   const videoSec = (t: Timelapse) =>
     t.frames > 0 ? `${(t.frames / videoFps).toFixed(1)} s at ${videoFps} fps` : '';
   const recording = $derived(status?.recording?.[deviceId] ?? null);
+  let usingRtsp = $state(false);
+  // While recording, a camera whose last picture is older than three frame
+  // intervals (at least a minute), or that never sent one a minute into the
+  // print, is producing no pictures, and the timelapse will be empty.
+  const starved = $derived.by(() => {
+    if (usingRtsp || !recording || !source?.camera) return false;
+    const limit = Math.max(3 * (source.frame_interval_seconds || 10), 60) * 1000;
+    const last = source.last_snapshot_at ? Date.parse(source.last_snapshot_at) : 0;
+    if (last) return Date.now() - last > limit;
+    return Date.now() - Date.parse(recording.started) > 60000;
+  });
 </script>
 
 <div class="timelapse">
@@ -285,14 +300,12 @@
       </span>
     {/if}
     {#if camName}
-      <label title="The camera's stream, e.g. rtsp://192.0.2.10/live. Saved through the server's camera API: the Connect server pulls the stream and records snapshots itself. Leave empty for a camera that pushes photos or serves a snapshot_url.">
-        stream URL
-        <input type="text" bind:value={streamUrl} placeholder="rtsp://… (optional)" size="24" />
-      </label>
-      <label title="How often the server records a snapshot of this camera, e.g. 5s.">
-        snapshot every
-        <input type="text" bind:value={snapEvery} size="5" />
-      </label>
+      {#if !usingRtsp}
+        <label title="How often Connect records a picture of this camera, e.g. 5s (its snapshot_every setting).">
+          snapshot every
+          <input type="text" bind:value={snapEvery} size="5" />
+        </label>
+      {/if}
       <label title="Fewest seconds between two saved frames while this printer prints. 0 = default (10 s).">
         frame every (s)
         <input type="number" min="0" max="86400" bind:value={frameInterval} size="5" />
@@ -318,6 +331,16 @@
     {#if !settings?.enabled}Recording is switched off.{/if}
   </p>
 
+  <RtspSource {deviceId} when="while the printer records" bind:usingRtsp />
+
+  {#if starved}
+    <p class="err">
+      No picture of camera “{source?.camera}” has arrived {source?.last_snapshot_at ? `since ${fmtTime(source.last_snapshot_at)}` : 'during this print'}:
+      this timelapse stays empty until one does. A camera that only streams RTSP (such as the Buddy3D camera)
+      needs the RTSP picture source; see above.
+    </p>
+  {/if}
+
   {#if recording}
     <p class="recording">● recording print {recording.job_id.slice(0, 8)}… — {recording.frames} frames saved ({fmtTime(recording.started)})</p>
   {/if}
@@ -329,7 +352,7 @@
   {#each timelapses as t (t.id)}
     <div class="card">
       {#if t.video_url}
-        <video controls preload="metadata" src={`${mount}${t.video_url}`}>
+        <video controls preload="metadata" src={`${mount}/timelapses/${encodeURIComponent(t.id)}/video`}>
           <track kind="captions" />
         </video>
       {:else}
