@@ -1,6 +1,8 @@
 <script lang="ts">
   // The "Timelapse guide" page in the left-hand Extensions menu. A page takes
-  // no props; it is static instructions, kept minimal on purpose.
+  // no props; it is static instructions, kept minimal on purpose, plus the
+  // suggested RTSP settings (stream-hints.svelte).
+  import StreamHints from './stream-hints.svelte';
 </script>
 
 <div class="guide">
@@ -22,7 +24,7 @@
   <p>On the Timelapse tab:</p>
   <ul>
     <li>pick the printer's <strong>camera</strong> from the dropdown,</li>
-    <li>if it only streams RTSP (such as the Buddy3D camera), set <strong>Picture source</strong> to <strong>RTSP address</strong>, type it (e.g. <code>rtsp://192.0.2.10/live</code>; switch the Buddy3D's local stream on in the Prusa app first) and click <strong>Save picture source</strong> — the module then takes the frames itself with ffmpeg while the printer records. Connect makes no pictures out of an RTSP stream by itself;</li>
+    <li>if it only streams RTSP (such as the Buddy3D camera), have an administrator assign the printer its stream on the extension's settings (Settings, Extensions): an entry <code>&lt;printer-id&gt;=&lt;camera host&gt;/&lt;path&gt;</code> in <code>camera_streams</code> (e.g. <code>&lt;printer-id&gt;=192.168.1.100/live</code>; the RTSP form on the tab shows it ready to copy) and the camera host in <code>camera_hosts</code>. Then set <strong>Picture source</strong> to <strong>RTSP stream</strong>, type the camera's user name and password (both empty for the Buddy3D camera, with its local stream switched on in the Prusa app) and click <strong>Save picture source</strong> — the module then takes the frames itself while the printer records. Connect makes no pictures out of an RTSP stream by itself;</li>
     <li>for any other camera, set <strong>snapshot every</strong> (e.g. <code>5s</code>) — how often Connect records a picture of it,</li>
     <li>set <strong>frame every (s)</strong> and <strong>video fps</strong> — how often frames are captured during a print and the frame rate of the final video,</li>
     <li>click <strong>Save camera</strong>.</li>
@@ -32,6 +34,19 @@
     ffmpeg for pictures. While a print records, the tab warns when no picture arrives, and the RTSP
     source shows when it took its last frame or why it could not.
   </p>
+
+  <h3>RTSP streams: what the administrator sets</h3>
+  <p>
+    Which stream a printer's frames come from is an administrator's choice, made once on the extension's settings
+    (Settings, Extensions, Timelapse):
+  </p>
+  <ul>
+    <li><code>camera_hosts</code>: the camera hosts, e.g. <code>192.168.1.100</code>;</li>
+    <li><code>camera_streams</code>: one <code>&lt;printer-id&gt;=&lt;host&gt;/&lt;path&gt;</code> entry per printer, e.g.
+      <code>&lt;printer-id&gt;=192.168.1.100/live</code>.</li>
+  </ul>
+  <p>Several entries are separated by commas. No user name or password goes there: it is typed on the printer's tab.</p>
+  <StreamHints />
 
   <h2>3. Print and watch</h2>
   <p>

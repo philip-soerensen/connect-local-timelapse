@@ -14,10 +14,15 @@ type config struct {
 	VideoCRF         int   `json:"video_crf"`
 	KeepPrints       int   `json:"keep_prints"`
 	MaxFrameBytes    int64 `json:"max_frame_bytes"`
-	// CameraHosts is an optional comma-separated allowlist of the RTSP
-	// camera hosts the camera feeds may pull from. Empty allows the host a
-	// person who may operate the camera typed into its section.
+	// MaxFrames caps the frames of one recording; a longer print is thinned
+	// (every other frame dropped, half the rate after) instead of growing.
+	MaxFrames int `json:"max_frames"`
+	// CameraHosts lists the hosts, comma-separated, an RTSP stream may be
+	// on: the egress module.yaml declares. Empty allows none.
 	CameraHosts string `json:"camera_hosts"`
+	// CameraStreams assigns each printer its RTSP stream: comma-separated
+	// <printer-id>=<host>[:554]/<path> entries (feed.go).
+	CameraStreams string `json:"camera_streams"`
 }
 
 func defaultConfig() config {
@@ -28,6 +33,7 @@ func defaultConfig() config {
 		VideoCRF:         23,
 		KeepPrints:       5,
 		MaxFrameBytes:    8 << 20,
+		MaxFrames:        3600,
 	}
 }
 
@@ -43,11 +49,14 @@ func (c config) validate() error {
 	if c.VideoCRF < 0 || c.VideoCRF > 51 {
 		return fmt.Errorf("connect-timelapse: video_crf %d is outside [0, 51]", c.VideoCRF)
 	}
-	if c.KeepPrints < 1 || c.KeepPrints > 1000 {
-		return fmt.Errorf("connect-timelapse: keep_prints %d is outside [1, 1000]", c.KeepPrints)
+	if c.KeepPrints < 1 || c.KeepPrints > 50 {
+		return fmt.Errorf("connect-timelapse: keep_prints %d is outside [1, 50]", c.KeepPrints)
 	}
-	if c.MaxFrameBytes < 1024 || c.MaxFrameBytes > 64<<20 {
-		return fmt.Errorf("connect-timelapse: max_frame_bytes %d is outside [1024, 67108864]", c.MaxFrameBytes)
+	if c.MaxFrames < 100 || c.MaxFrames > 20000 {
+		return fmt.Errorf("connect-timelapse: max_frames %d is outside [100, 20000]", c.MaxFrames)
+	}
+	if c.MaxFrameBytes < 1024 || c.MaxFrameBytes > 8<<20 {
+		return fmt.Errorf("connect-timelapse: max_frame_bytes %d is outside [1024, 8388608]", c.MaxFrameBytes)
 	}
 	return nil
 }

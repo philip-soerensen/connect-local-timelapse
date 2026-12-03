@@ -1,5 +1,95 @@
 # Changelog
 
+## 0.4.4
+
+(0.4.3 was a local test build and was never released.)
+
+- **A camera's frames are shown only to who may see the camera.** A
+  recording notes every Connect camera it holds frames of, and the record,
+  its video and its frames are shown, listed or deleted only for a caller who
+  may observe the printer and every one of those cameras (a camera is a
+  device of its own, whose grants an administrator may withdraw apart from
+  the printer's). Frames of the printer's RTSP stream need the printer
+  alone. A recording made before recordings noted their cameras is shown to
+  nobody; `keep_prints` removes it in time.
+- **Picking a camera needs permission to see it.** `POST /sources` checks that
+  the caller may observe the camera named, besides operating the printer. A
+  camera that sends its snapshots without a printer feeds every printer
+  whose source was saved with that check, so naming it on one printer takes
+  nothing from another; a source saved by an earlier version keeps working
+  for snapshots that name their printer, and needs to be saved again to take
+  a printer-less camera's. An empty recording says so without naming the
+  camera. The camera's name and when it last sent a picture are shown only
+  to a caller who may observe that camera. A printer's own frame interval is
+  at least 5 seconds, and it is kept for a printer with no camera picked.
+- **The administrator assigns each printer its RTSP stream.** The new
+  `camera_streams` setting holds `<printer-id>=<host>/<path>` entries, and
+  `camera_hosts` lists the hosts those streams may be on (the declared
+  egress). A printer's frames come only from the stream assigned to it, read
+  again before every frame; on the Timelapse tab a person who may operate
+  the printer only turns the RTSP source on and types the camera's user name
+  and password. Nobody picks a host or a path on a tab, so the operator of
+  one printer cannot use another printer's camera. A source saved by 0.4.2
+  keeps its user name and password; its stream is now the assigned one.
+- **Recordings are capped.** New option `max_frames` (default 3600, ten hours
+  at the default interval; at most 20000). A print that reaches it is thinned
+  instead of growing: every other frame is dropped and the capture rate
+  halves, again each time the limit is reached, so the timelapse still
+  covers the whole print. Thinning only deletes; the frames are renumbered
+  for ffmpeg once, right before the video is assembled, and a recording takes
+  no more frames once its assembly starts.
+- **Every frame is re-encoded before it is saved.** A frame must be a JPEG
+  declaring at most 4096 pixels a side and 4096 by 2160 in all; the module
+  decodes it and saves a JPEG of its own making, so nothing else a camera's
+  file held (such as a second, larger image) reaches ffmpeg.
+- **`keep_prints` applies to each printer on its own** (1 to 50), so one
+  printer's jobs never delete another printer's timelapses.
+- **Video assembly stays inside the memory budget**: ffmpeg decodes with one
+  thread and refuses a picture over the size above, fits every picture
+  inside 1920 by 1080 (portrait ones too) and reads only the frames
+  directory. Measured: about 300 MB for 4K landscape frames and 170 MB for
+  portrait ones. A recording whose assembly did not finish twice is marked
+  failed instead of being tried again at every start. ffmpeg's own output is
+  not shown. `max_frame_bytes` is at most 8 MiB.
+- **RTSP cameras: the extension reads the stream itself, and ffmpeg has no
+  network access.** For each frame the extension opens one TCP connection,
+  to the camera's host on port 554, and speaks RTSP itself, logging in with
+  Digest only (Basic would send the password readable); a redirect (to this
+  host or any other) or a stream description naming another host never
+  leads to a second connection. It takes the first complete H.264 or H.265
+  keyframe, checks the coded picture size its parameter sets declare (at
+  most 4096 pixels a side and 4096 by 2160 in all, before any cropping),
+  and hands only those bytes to ffmpeg on its stdin, which decodes them with
+  one thread. ffmpeg may open nothing but its pipes, and no address or
+  credential is on any command line. What a camera sends never reaches a log
+  line, and a fault while reading it fails that frame only. Only `rtsp://`
+  is accepted, on port 554 or with no port; a host ffmpeg and the check could
+  read differently (such as `host:8080:554`) is refused, and so are
+  loopback, link-local, NAT64, 6to4, Teredo and cloud-metadata addresses,
+  also when a name resolves to one at connect time. At most two grabs run at
+  once, each bounded to 20 seconds, and a printer's interval is at least 5
+  seconds.
+- **No credential is shown.** The user name and password are shown only as
+  `xxxxx`, and the assigned stream with everything but its host hidden.
+  Errors and log lines carry fixed sentences only, never the address or what
+  a camera or ffmpeg said, and an error that could name a server path is
+  answered generically.
+- **Logins are not retried.** A camera that refuses the user name or
+  password is not asked again until other credentials are saved, and then,
+  while the extension runs, not before five minutes have passed, whatever is
+  saved or removed in between; saving the same credentials again changes
+  nothing.
+- **Every route but `/healthz` refuses a request that names no caller**,
+  before anything is asked or read. A record that does not exist answers as
+  slowly as one the caller may not see, so the time of an answer does not
+  tell which ids exist. Frames and videos are served with
+  `X-Content-Type-Options: nosniff`.
+- The `timelapse.ready` event names no printer, record or time, since the
+  host delivers it to every viewer of the extension: it says that a
+  timelapse is ready, and the Timelapse tab shows which.
+- The recordings and sources indexes are written atomically, and error
+  messages no longer show the server's data path.
+
 ## 0.4.2
 
 Cameras that only stream RTSP, such as the Buddy3D camera, give frames again,

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
@@ -40,7 +41,9 @@ const readAction = "observe"
 // object, without writing an answer. Deny on any error, and with no access
 // client at all.
 func (a *app) canOperate(r *http.Request, action, objectType, objectID string) bool {
-	if a.access == nil {
+	// An empty subject is this instance itself to access.check: a request
+	// with no principal is refused, never asked about.
+	if a.access == nil || routesapi.PrincipalOf(r) == "" || objectID == "" {
 		return false
 	}
 	decision, err := a.access.Check(r.Context(), accessapi.CheckParams{
@@ -119,6 +122,24 @@ func (c *callerAccess) maySee(ctx context.Context, printer string) bool {
 	return allowed
 }
 
+// maySeeSession reports whether the caller may see a recording: observe on
+// its printer and on every camera it holds frames of. A camera is a device
+// of its own, whose grants an administrator may withdraw apart from the
+// printer's, and its frames are shown only to whom may observe it. Frames of
+// the printer's RTSP source come from the stream the administrator assigned
+// to that printer, so observing the printer covers them.
+func (c *callerAccess) maySeeSession(ctx context.Context, sess session) bool {
+	if !c.maySee(ctx, sess.Printer) {
+		return false
+	}
+	for _, cam := range sess.Cameras {
+		if cam != rtspCamera && !c.maySee(ctx, cam) {
+			return false
+		}
+	}
+	return true
+}
+
 // maySeeOr403 answers whether the caller of r may read the named printer, and
 // writes 403 when not. A listing narrowed by ?printer uses this: the question
 // is about a printer the caller named, and a denial there answers the same for
@@ -169,7 +190,7 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 	// printers the caller may see, like every other listing here.
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
 		cfg := a.settings.load()
-		_, ffmpegErr := exec.LookPath(ffmpegPath)
+		_, ffmpegErr := exec.LookPath(ffmpegPath())
 		caller := a.callerAccessFor(r)
 		a.mu.Lock()
 		acts := make([]*activeSession, 0, len(a.active))
@@ -181,15 +202,16 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 		// in the activeSession copy, so read it back per session.
 		active := map[string]any{}
 		for _, act := range acts {
-			if !caller.maySee(r.Context(), act.sess.Printer) {
-				continue
-			}
-			frames := act.sess.Frames
+			cur := act.sess
 			if s := a.getStore(); s != nil {
-				if cur, ok := s.getSession(act.sess.ID); ok {
-					frames = cur.Frames
+				if c, ok := s.getSession(act.sess.ID); ok {
+					cur = c
 				}
 			}
+			if !caller.maySeeSession(r.Context(), cur) {
+				continue
+			}
+			frames := cur.Frames
 			active[act.sess.Printer] = map[string]any{
 				"session": act.sess.ID,
 				"job_id":  act.sess.JobID,
@@ -210,7 +232,7 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 				}
 				kept := 0
 				for _, sess := range s.listSessions("") {
-					if caller.maySee(r.Context(), sess.Printer) {
+					if caller.maySeeSession(r.Context(), sess) {
 						kept++
 					}
 				}
@@ -236,6 +258,8 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 	// GET /config answers the effective config for API users.
 	mux.HandleFunc("GET /config", func(w http.ResponseWriter, r *http.Request) {
 		cfg := a.settings.load()
+		// The network's camera addresses are the operator's.
+		cfg.CameraHosts, cfg.CameraStreams = "", ""
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"config":   cfg,
@@ -259,12 +283,12 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 				return
 			}
 			if src, ok := store.sourceOf(id); ok {
-				out[id] = a.publicSourceOf(src, def)
+				out[id] = a.publicSourceFor(r.Context(), caller, src, def)
 			}
 		} else {
 			for id, src := range store.allSources() {
 				if caller.maySee(r.Context(), id) {
-					out[id] = a.publicSourceOf(src, def)
+					out[id] = a.publicSourceFor(r.Context(), caller, src, def)
 				}
 			}
 		}
@@ -279,14 +303,14 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 	})
 
 	// POST /sources sets the camera input for one printer. Only a caller that
-	// may operate the printer may change it. An empty camera clears the
-	// source.
+	// may operate the printer may change it. A source with no camera and
+	// default settings clears it.
 	mux.HandleFunc("POST /sources", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Printer string `json:"printer"`
 			Source  source `json:"source"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil {
 			http.Error(w, `{"error":"bad json"}`, http.StatusBadRequest)
 			return
 		}
@@ -297,8 +321,8 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 		body.Source.Camera = strings.TrimSpace(body.Source.Camera)
 		// Per-printer capture settings: 0 means "use the default"; anything
 		// else must be inside the same bounds the global options once had.
-		if body.Source.FrameIntervalSec < 0 || body.Source.FrameIntervalSec > 86400 {
-			http.Error(w, `{"error":"frame_interval_seconds outside [0, 86400] (0 = default)"}`, http.StatusBadRequest)
+		if fi := body.Source.FrameIntervalSec; fi != 0 && (fi < minFrameInterval || fi > 86400) {
+			http.Error(w, fmt.Sprintf(`{"error":"frame_interval_seconds must be 0 (the default) or between %d and 86400"}`, minFrameInterval), http.StatusBadRequest)
 			return
 		}
 		if body.Source.VideoFPS < 0 || body.Source.VideoFPS > 120 {
@@ -308,8 +332,20 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 		if !a.mayOperate(w, r, "operate", "device", body.Printer) {
 			return
 		}
+		// The camera is a device of its own: a caller who operates this
+		// printer may still not see the camera named. Its snapshots reach
+		// this printer's recordings, so the caller must observe it too.
+		body.Source.CameraChecked = false
+		if body.Source.Camera != "" {
+			if !a.callerAccessFor(r).maySee(r.Context(), body.Source.Camera) {
+				http.Error(w, `{"error":"the caller may not see this camera"}`, http.StatusForbidden)
+				return
+			}
+			body.Source.CameraChecked = true
+		}
 		if err := a.setSource(r.Context(), body.Printer, body.Source); err != nil {
-			http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusBadRequest)
+			slog.WarnContext(r.Context(), "a source could not be saved", "printer", body.Printer, "error", err)
+			http.Error(w, `{"error":"the source could not be saved"}`, http.StatusInternalServerError)
 			return
 		}
 		src, _ := a.getStore().sourceOf(body.Printer)
@@ -332,7 +368,7 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 		}
 		var items []session
 		for _, sess := range store.listSessions(printer) {
-			if !caller.maySee(r.Context(), sess.Printer) {
+			if !caller.maySeeSession(r.Context(), sess) {
 				continue
 			}
 			items = append(items, sess)
@@ -360,7 +396,10 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 			return
 		}
 		sess, ok := store.getSession(r.PathValue("id"))
-		if !ok || !a.callerAccessFor(r).maySee(r.Context(), sess.Printer) {
+		if !ok {
+			a.askAnyway(r)
+		}
+		if !ok || !a.callerAccessFor(r).maySeeSession(r.Context(), sess) {
 			http.Error(w, `{"error":"no such timelapse"}`, http.StatusNotFound)
 			return
 		}
@@ -380,10 +419,13 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 		}
 		sess, ok := store.getSession(r.PathValue("id"))
 		if !ok {
+			a.askAnyway(r)
+		}
+		if !ok {
 			http.Error(w, `{"error":"no such timelapse"}`, http.StatusNotFound)
 			return
 		}
-		if !a.canOperate(r, "operate", "device", sess.Printer) {
+		if !a.canOperate(r, "operate", "device", sess.Printer) || !a.callerAccessFor(r).maySeeSession(r.Context(), sess) {
 			http.Error(w, `{"error":"no such timelapse"}`, http.StatusNotFound)
 			return
 		}
@@ -392,7 +434,8 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 			return
 		}
 		if err := store.removeSession(sess.ID); err != nil {
-			http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusBadRequest)
+			slog.WarnContext(r.Context(), "a timelapse could not be removed", "session", sess.ID, "error", err)
+			http.Error(w, `{"error":"the timelapse could not be removed"}`, http.StatusInternalServerError)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -400,15 +443,19 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 	})
 
 	// GET /timelapses/{id}/video serves the assembled MP4 in ranged chunks, to
-	// a caller that may see the printer it was recorded on. A caller who may
-	// not is told what a record with no video is told.
+	// a caller that may see the recording (maySeeSession: its printer and
+	// every camera it holds frames of). A caller who may not is told what a
+	// record with no video is told.
 	mux.HandleFunc("GET /timelapses/{id}/video", func(w http.ResponseWriter, r *http.Request) {
 		store := a.storeOr503(w)
 		if store == nil {
 			return
 		}
 		sess, ok := store.getSession(r.PathValue("id"))
-		if !ok || !a.callerAccessFor(r).maySee(r.Context(), sess.Printer) || sess.VideoBytes <= 0 {
+		if !ok {
+			a.askAnyway(r)
+		}
+		if !ok || !a.callerAccessFor(r).maySeeSession(r.Context(), sess) || sess.VideoBytes <= 0 {
 			http.Error(w, `{"error":"no video for this timelapse"}`, http.StatusNotFound)
 			return
 		}
@@ -421,15 +468,18 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 	})
 
 	// GET /timelapses/{id}/frames/{name} serves one saved frame JPEG, to a
-	// caller that may see the printer the frame was recorded on, and answers
-	// as a record this module does not hold when it may not.
+	// caller that may see the recording (maySeeSession), and answers as a
+	// record this module does not hold when it may not.
 	mux.HandleFunc("GET /timelapses/{id}/frames/{name}", func(w http.ResponseWriter, r *http.Request) {
 		store := a.storeOr503(w)
 		if store == nil {
 			return
 		}
 		sess, ok := store.getSession(r.PathValue("id"))
-		if !ok || !a.callerAccessFor(r).maySee(r.Context(), sess.Printer) {
+		if !ok {
+			a.askAnyway(r)
+		}
+		if !ok || !a.callerAccessFor(r).maySeeSession(r.Context(), sess) {
 			http.Error(w, `{"error":"no such timelapse"}`, http.StatusNotFound)
 			return
 		}
@@ -441,7 +491,33 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 		serveFileRanged(w, r, p, "image/jpeg")
 	})
 
-	return mux
+	return callerRequired(mux)
+}
+
+// askAnyway asks the access check about nothing in particular, for a
+// record that does not exist: such a request then answers no faster than
+// one for a record of a printer the caller may not see, so the time of the
+// answer does not tell which ids exist.
+func (a *app) askAnyway(r *http.Request) {
+	if a.access != nil && routesapi.PrincipalOf(r) != "" {
+		_, _ = a.access.Check(r.Context(), accessapi.CheckParams{
+			Subject: routesapi.PrincipalOf(r), Action: readAction, ObjectType: "device", ObjectID: "-",
+		})
+	}
+}
+
+// publicSourceFor is publicSourceOf for one caller: when the camera last
+// sent a picture is the camera's activity, shown only to a caller who may
+// observe that camera.
+func (a *app) publicSourceFor(ctx context.Context, caller *callerAccess, src source, def config) publicSource {
+	p := a.publicSourceOf(src, def)
+	if src.Camera != "" && !caller.maySee(ctx, src.Camera) {
+		// The camera is a device of its own: a caller who may see the
+		// printer but not the camera learns neither its name nor when it
+		// last sent a picture.
+		p.Camera, p.LastSnapshotAt = "", ""
+	}
+	return p
 }
 
 // publicSourceOf is one printer's source as GET /sources answers it, with
@@ -509,6 +585,9 @@ func serveFileRanged(w http.ResponseWriter, r *http.Request, path, contentType s
 
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Content-Type", contentType)
+	// The bytes came from a camera: never let a browser read them as
+	// anything but what they are said to be.
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Last-Modified", info.ModTime().UTC().Format(http.TimeFormat))
 
 	start, end := int64(0), size-1

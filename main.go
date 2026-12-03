@@ -27,7 +27,7 @@ import (
 
 const (
 	name    = "connect-timelapse"
-	release = extension.Version("0.4.2")
+	release = extension.Version("0.4.4")
 )
 
 //go:embed openapi.json

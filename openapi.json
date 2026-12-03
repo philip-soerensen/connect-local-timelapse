@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "connect-timelapse",
-    "version": "0.4.2",
-    "description": "Routes connect-timelapse serves, relative to its mount /api/v1/modules/<namespace>/. Every read route asks access.check whether the caller may observe the printer the record belongs to. A listing holds only the printers the caller may see and is refused with 403 when ?printer names another printer; a route that answers with a stored record answers 404 for a record of a printer the caller may not observe, the same as for an id this module does not hold. Frames are copied from the camera snapshots the Connect server records; file routes answer ranged chunks of at most 512 KiB, because one module answer carries at most 1 MiB."
+    "version": "0.4.4",
+    "description": "Routes connect-timelapse serves, relative to its mount /api/v1/modules/<namespace>/. Every read route asks access.check whether the caller may observe the printer the record belongs to, and every camera the record holds frames of. A listing holds only what the caller may see and is refused with 403 when ?printer names another printer; a route that answers with a stored record answers 404 for a record the caller may not see, the same as for an id this module does not hold. Frames are copied from the camera snapshots the Connect server records, or taken from the RTSP stream an administrator assigned to the printer, and saved re-encoded; file routes answer ranged chunks of at most 512 KiB, because one module answer carries at most 1 MiB. Every route but /healthz refuses a request that names no caller (403) before anything is asked or read."
   },
   "paths": {
     "/healthz": {
@@ -22,7 +22,7 @@
       "get": {
         "operationId": "read-status",
         "summary": "Module state",
-        "description": "Whether the module is enabled, whether ffmpeg was found on the server, the active recordings and how many finished records are kept. The recordings are narrowed to the printers the caller may observe, and sessions_kept counts only those.",
+        "description": "Whether the module is enabled, whether ffmpeg was found on the server, the active recordings and how many finished records are kept. Both hold only the recordings the caller may see: of printers it may observe, with frames of cameras it may observe.",
         "responses": {
           "200": {
             "description": "The state.",
@@ -102,7 +102,7 @@
       "get": {
         "operationId": "read-config",
         "summary": "Effective config object",
-        "description": "The same settings as /settings, as one config object, for API users.",
+        "description": "The same settings as /settings, as one config object, for API users. camera_hosts and camera_streams are not shown.",
         "responses": {
           "200": {
             "description": "The config.",
@@ -156,7 +156,7 @@
       "post": {
         "operationId": "set-source",
         "summary": "Set the camera input for one printer",
-        "description": "Body: {\"printer\":\"<device-id>\",\"source\":{\"camera\":\"<camera-name>\",\"frame_interval_seconds\":10,\"video_fps\":24}}. frame_interval_seconds and video_fps are this printer's capture settings (0 = the built-in default of 10 s / 24 fps); they are configured only on the Timelapse tab, not in the global settings. The named camera must be one of this printer's cameras; frames are saved from the snapshots the server records for it. An empty camera clears the source. The caller must be allowed to operate the printer.",
+        "description": "Body: {\"printer\":\"<device-id>\",\"source\":{\"camera\":\"<camera-name>\",\"frame_interval_seconds\":10,\"video_fps\":24}}. frame_interval_seconds and video_fps are this printer's capture settings (0 = the built-in default of 10 s / 24 fps; an interval is otherwise 5 to 86400 s); they are configured only on the Timelapse tab, not in the global settings. The camera named is meant to be one of this printer's cameras; frames are saved from the snapshots the server records for it. A source with no camera and default settings clears it. The caller must be allowed to operate the printer. A camera named in the source needs observe on that camera (device:<camera>) for the caller, besides operate on the printer. Only a source saved with that check takes the snapshots of a camera that announces them without a printer; every printer whose checked source names that camera gets them, and who sees the recordings is decided when they are read.",
         "requestBody": {
           "required": true,
           "content": {
@@ -184,7 +184,7 @@
       "get": {
         "operationId": "list-timelapses",
         "summary": "Retained timelapse records",
-        "description": "Every retained print record of the printers the caller may observe, newest first, or one printer's with ?printer=<id> (403 for a printer the caller may not observe). Each item carries the state, frame count, outcome and the video_url to play. It takes observe on each printer listed, and records of printers the caller reaches nothing on are left out.",
+        "description": "Every retained print record the caller may see, newest first, or one printer's with ?printer=<id> (403 for a printer the caller may not observe). Each item carries the state, frame count, outcome and the video_url to play. A camera is a device of its own: a recording holds frames of the cameras it names, and only a caller who may observe every one of them (besides the printer) sees it. Frames of the printer's RTSP stream need observe on the printer alone, since the administrator assigned that stream to it; a recording made before recordings named their cameras is shown to nobody.",
         "responses": {
           "200": {
             "description": "The records.",
@@ -217,7 +217,7 @@
       "get": {
         "operationId": "get-timelapse",
         "summary": "One timelapse record",
-        "description": "One retained print record by its session id. It takes observe on the printer the record belongs to; a record of a printer the caller may not observe answers 404, the same as an id this module does not hold, so a probe says nothing about another printer.",
+        "description": "One retained print record by its session id, to a caller who may observe its printer and every camera it holds frames of; any other record answers 404, the same as an id this module does not hold, so a probe says nothing about another printer or camera.",
         "responses": {
           "200": {
             "description": "The record.",
@@ -237,7 +237,7 @@
       "delete": {
         "operationId": "delete-timelapse",
         "summary": "Delete one timelapse record",
-        "description": "Removes the record, its frames and its video. The host already requires operate_resource on this module's instance for a DELETE; on top of that the caller must be allowed to operate the record's printer. A record of a printer the caller may not operate answers 404, the same as an id this module does not hold, so a delete attempt says nothing about another printer. A still-recording print is refused with 409.",
+        "description": "Removes the record, its frames and its video. The host already requires operate_resource on this module's instance for a DELETE; on top of that the caller must be allowed to operate the record's printer and to see the record (observe on every camera it holds frames of). Any other record answers 404, the same as an id this module does not hold. A still-recording print is refused with 409.",
         "responses": {
           "200": {
             "description": "Deleted."
@@ -255,7 +255,7 @@
       "get": {
         "operationId": "get-timelapse-video",
         "summary": "Play the assembled timelapse video",
-        "description": "The MP4 assembled for one print, served with Range support in chunks of at most 512 KiB (one module answer carries at most 1 MiB, so a request without a Range header is answered 416 for a video larger than that; browsers send a Range). Answers 206 with Content-Range for ranged requests, video/mp4. It takes observe on the printer the record belongs to; a record of another printer answers 404, which is what a record with no video answers too.",
+        "description": "The MP4 assembled for one print, served with Range support in chunks of at most 512 KiB (one module answer carries at most 1 MiB, so a request without a Range header is answered 416 for a video larger than that; browsers send a Range). Answers 206 with Content-Range for ranged requests, video/mp4, with X-Content-Type-Options: nosniff. It takes observe on the printer the record belongs to and on every camera it holds frames of; any other record answers 404, which is what a record with no video answers too.",
         "parameters": [
           {
             "name": "id",
@@ -312,7 +312,7 @@
       "get": {
         "operationId": "get-timelapse-frame",
         "summary": "One saved frame",
-        "description": "One JPEG frame of one print, named 000000001.jpg and up, served with the same Range rules as the video. It takes observe on the printer the record belongs to; a frame of another printer's record answers 404, the same as an id this module does not hold.",
+        "description": "One JPEG frame of one print, named 000000001.jpg and up, served with the same Range rules as the video. It takes observe on the printer the record belongs to and on every camera it holds frames of; any other record's frame answers 404, the same as an id this module does not hold.",
         "parameters": [
           {
             "name": "id",
@@ -362,7 +362,7 @@
       "get": {
         "operationId": "list-rtsp-sources",
         "summary": "The RTSP picture sources of the printers the caller may observe",
-        "description": "A printer with an RTSP source gets its frames from that stream: the module pulls one JPEG per interval with the server's ffmpeg, only while it wants frames, and uses it itself (nothing is handed to Connect). Only printers the caller may observe are listed. Passwords are masked.",
+        "description": "The saved RTSP picture sources of the printers the caller may observe. A printer's stream is the one the camera_streams setting assigns to it; a source holds only the camera's user name and password, shown as xxxxx.",
         "responses": {
           "200": {
             "description": "The sources.",
@@ -379,15 +379,32 @@
                           "printer": {
                             "type": "string"
                           },
-                          "rtsp_url": {
+                          "saved": {
+                            "type": "boolean",
+                            "description": "The printer takes its frames from its RTSP stream."
+                          },
+                          "assigned": {
+                            "type": "boolean",
+                            "description": "camera_streams assigns the printer a usable stream."
+                          },
+                          "problem": {
                             "type": "string",
-                            "description": "The address with the password masked as xxxxx."
+                            "description": "Why the assignment is not usable, when it is not."
+                          },
+                          "stream": {
+                            "type": "string",
+                            "description": "The assigned stream with everything after its host shown as xxxxx."
                           },
                           "host": {
                             "type": "string"
                           },
-                          "has_password": {
-                            "type": "boolean"
+                          "user": {
+                            "type": "string",
+                            "description": "xxxxx when a user name is saved, else empty. Never the user name."
+                          },
+                          "password": {
+                            "type": "string",
+                            "description": "xxxxx when a password is saved, else empty. Never the password."
                           },
                           "last_frame": {
                             "type": "string",
@@ -398,7 +415,12 @@
                           },
                           "stopped": {
                             "type": "boolean",
-                            "description": "The camera refused the login; the source waits for new credentials instead of retrying."
+                            "description": "The camera refused the login; the source waits for other credentials instead of retrying."
+                          },
+                          "next_login": {
+                            "type": "string",
+                            "format": "date-time",
+                            "description": "After the camera refused a login, the earliest time it is asked again, whatever is saved in between."
                           }
                         }
                       }
@@ -414,8 +436,8 @@
     "/rtsp-sources/{printer}": {
       "get": {
         "operationId": "read-rtsp-source",
-        "summary": "One printer's RTSP picture source",
-        "description": "Answers 404 for a printer with no RTSP source and for one the caller may not observe.",
+        "summary": "One printer's RTSP picture source and assigned stream",
+        "description": "Answers for a printer the caller may observe, saved or not, with the stream camera_streams assigns to it (or why none is usable). Answers 404 for one the caller may not observe.",
         "parameters": [
           {
             "name": "printer",
@@ -437,15 +459,32 @@
                     "printer": {
                       "type": "string"
                     },
-                    "rtsp_url": {
+                    "saved": {
+                      "type": "boolean",
+                      "description": "The printer takes its frames from its RTSP stream."
+                    },
+                    "assigned": {
+                      "type": "boolean",
+                      "description": "camera_streams assigns the printer a usable stream."
+                    },
+                    "problem": {
                       "type": "string",
-                      "description": "The address with the password masked as xxxxx."
+                      "description": "Why the assignment is not usable, when it is not."
+                    },
+                    "stream": {
+                      "type": "string",
+                      "description": "The assigned stream with everything after its host shown as xxxxx."
                     },
                     "host": {
                       "type": "string"
                     },
-                    "has_password": {
-                      "type": "boolean"
+                    "user": {
+                      "type": "string",
+                      "description": "xxxxx when a user name is saved, else empty. Never the user name."
+                    },
+                    "password": {
+                      "type": "string",
+                      "description": "xxxxx when a password is saved, else empty. Never the password."
                     },
                     "last_frame": {
                       "type": "string",
@@ -456,7 +495,12 @@
                     },
                     "stopped": {
                       "type": "boolean",
-                      "description": "The camera refused the login; the source waits for new credentials instead of retrying."
+                      "description": "The camera refused the login; the source waits for other credentials instead of retrying."
+                    },
+                    "next_login": {
+                      "type": "string",
+                      "format": "date-time",
+                      "description": "After the camera refused a login, the earliest time it is asked again, whatever is saved in between."
                     }
                   }
                 }
@@ -464,7 +508,7 @@
             }
           },
           "404": {
-            "description": "No source for this caller.",
+            "description": "The caller may not observe this printer.",
             "content": {
               "application/json": {
                 "schema": {
@@ -478,8 +522,8 @@
       },
       "post": {
         "operationId": "write-rtsp-source",
-        "summary": "Set one printer's RTSP picture source, and (re)start it",
-        "description": "Body: {rtsp_url}. rtsp_url must be rtsp:// or rtsps:// with a host (and on the camera_hosts list when the operator set one); a password sent back as xxxxx keeps the stored one. Requires the caller to operate the printer.",
+        "summary": "Turn on one printer's RTSP picture source with the camera's login",
+        "description": "Body: {user, password}, nothing else: the stream is the one the camera_streams setting assigns to this printer, on a host camera_hosts lists, and no request names a host or a path. xxxxx keeps the saved user name or password. Saving what is saved already changes nothing, and after the camera refused a login it is not asked again for five minutes, whatever is saved. The module speaks RTSP itself over one TCP connection to that host on port 554, logs in with Digest only, follows no redirect, and gives ffmpeg only the keyframe it takes. Requires the caller to operate the printer.",
         "parameters": [
           {
             "name": "printer",
@@ -496,21 +540,24 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
-                  "rtsp_url": {
-                    "type": "string"
+                  "user": {
+                    "type": "string",
+                    "maxLength": 256
+                  },
+                  "password": {
+                    "type": "string",
+                    "maxLength": 256
                   }
-                },
-                "required": [
-                  "rtsp_url"
-                ]
+                }
               }
             }
           }
         },
         "responses": {
           "200": {
-            "description": "The source now running.",
+            "description": "The source.",
             "content": {
               "application/json": {
                 "schema": {
@@ -519,15 +566,32 @@
                     "printer": {
                       "type": "string"
                     },
-                    "rtsp_url": {
+                    "saved": {
+                      "type": "boolean",
+                      "description": "The printer takes its frames from its RTSP stream."
+                    },
+                    "assigned": {
+                      "type": "boolean",
+                      "description": "camera_streams assigns the printer a usable stream."
+                    },
+                    "problem": {
                       "type": "string",
-                      "description": "The address with the password masked as xxxxx."
+                      "description": "Why the assignment is not usable, when it is not."
+                    },
+                    "stream": {
+                      "type": "string",
+                      "description": "The assigned stream with everything after its host shown as xxxxx."
                     },
                     "host": {
                       "type": "string"
                     },
-                    "has_password": {
-                      "type": "boolean"
+                    "user": {
+                      "type": "string",
+                      "description": "xxxxx when a user name is saved, else empty. Never the user name."
+                    },
+                    "password": {
+                      "type": "string",
+                      "description": "xxxxx when a password is saved, else empty. Never the password."
                     },
                     "last_frame": {
                       "type": "string",
@@ -538,7 +602,12 @@
                     },
                     "stopped": {
                       "type": "boolean",
-                      "description": "The camera refused the login; the source waits for new credentials instead of retrying."
+                      "description": "The camera refused the login; the source waits for other credentials instead of retrying."
+                    },
+                    "next_login": {
+                      "type": "string",
+                      "format": "date-time",
+                      "description": "After the camera refused a login, the earliest time it is asked again, whatever is saved in between."
                     }
                   }
                 }
@@ -546,7 +615,7 @@
             }
           },
           "400": {
-            "description": "The address was refused.",
+            "description": "Refused: no stream is assigned, or the body is not {user, password}.",
             "content": {
               "application/json": {
                 "schema": {
@@ -571,8 +640,8 @@
       },
       "delete": {
         "operationId": "delete-rtsp-source",
-        "summary": "Stop and forget one printer's RTSP picture source",
-        "description": "The printer goes back to Connect's snapshots of its cameras. Requires the caller to operate the printer.",
+        "summary": "Turn off one printer's RTSP picture source",
+        "description": "Forgets the saved login; the printer goes back to Connect's snapshots of its cameras. Requires the caller to operate the printer.",
         "parameters": [
           {
             "name": "printer",
@@ -590,7 +659,14 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "additionalProperties": true
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "printer": {
+                      "type": "string"
+                    }
+                  }
                 }
               }
             }

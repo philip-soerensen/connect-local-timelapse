@@ -2,18 +2,22 @@
   rtsp-source.svelte is shared, byte for byte, by failure-detector and
   connect-timelapse. Edit it in one module and copy it to the other.
 
-  A printer's picture source: Connect's pictures of its camera, or an RTSP
-  address this module pulls frames from itself with the server's ffmpeg
+  A printer's picture source: Connect's pictures of its camera, or the RTSP
+  stream an administrator assigned to this printer in the extension's
+  camera_streams setting, which this module pulls frames from itself
   (feed.go). Connect makes no pictures out of an RTSP stream, so a camera that
-  only streams RTSP, such as the Buddy3D camera, needs the second. The address
-  is typed here and kept by the module, so a password is never read back from
-  the server's masked camera settings. Nothing is handed to Connect: taking
-  the frames needs no permission on the printer.
+  only streams RTSP, such as the Buddy3D camera, needs the second. Nobody
+  picks a host or a path here: a person who may operate the printer only
+  turns the source on and types the camera's user name and password, which
+  the module keeps and shows only as xxxxx. Nothing is handed to Connect:
+  taking the frames needs no permission on the printer.
 
   usingRtsp is bound by the tab, so it can hide what only Connect's pictures
   need.
 -->
 <script lang="ts">
+  import StreamHints from './stream-hints.svelte';
+
   interface Props {
     deviceId: string;
     /** What the frames are taken for, for the hint: "while it prints". */
@@ -25,20 +29,27 @@
   // The bundle is served under /api/v1/modules/<namespace>/ui/.
   const ns = new URL(import.meta.url).pathname.split('/')[4];
   const mount = `/api/v1/modules/${ns}`;
+  const mask = 'xxxxx';
 
   interface Source {
     printer: string;
-    rtsp_url: string;
-    host: string;
-    has_password: boolean;
+    saved: boolean;
+    assigned: boolean;
+    problem?: string;
+    stream?: string;
+    host?: string;
+    user: string;
+    password: string;
     last_frame?: string;
     last_error?: string;
     stopped?: boolean;
+    next_login?: string;
   }
 
   let source = $state<Source | null>(null);
   let mode = $state<'connect' | 'rtsp'>('connect');
-  let rtspUrl = $state('');
+  let user = $state('');
+  let password = $state('');
   let busy = $state(false);
   let error = $state('');
   let notice = $state('');
@@ -47,9 +58,10 @@
   // What the server holds: the panel shows it at all times, so a choice on
   // the radio buttons that is not saved yet is never mistaken for the one in
   // use.
-  const saved = $derived<'connect' | 'rtsp'>(source ? 'rtsp' : 'connect');
+  const saved = $derived<'connect' | 'rtsp'>(source?.saved ? 'rtsp' : 'connect');
   const dirty = $derived(
-    mode !== saved || (mode === 'rtsp' && rtspUrl.trim() !== (source?.rtsp_url ?? '')),
+    mode !== saved ||
+      (mode === 'rtsp' && (user !== (source?.user ?? '') || password !== (source?.password ?? ''))),
   );
 
   $effect(() => {
@@ -63,8 +75,9 @@
       source = r.ok ? await r.json() : null;
       if (!filled) {
         // Prefill once, so the poll does not undo what is being typed.
-        mode = source ? 'rtsp' : 'connect';
-        rtspUrl = source?.rtsp_url ?? '';
+        mode = source?.saved ? 'rtsp' : 'connect';
+        user = source?.user ?? '';
+        password = source?.password ?? '';
         filled = true;
       }
     } catch (e: any) {
@@ -88,11 +101,11 @@
           await fetch(`${mount}/rtsp-sources/${encodeURIComponent(deviceId)}`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ rtsp_url: rtspUrl.trim() }),
+            body: JSON.stringify({ user, password }),
           }),
         );
-        notice = `Saved. Frames are taken from this address ${when}.`;
-      } else if (source) {
+        notice = `Saved. Frames are taken from the assigned stream ${when}.`;
+      } else if (source?.saved) {
         await answer(await fetch(`${mount}/rtsp-sources/${encodeURIComponent(deviceId)}`, { method: 'DELETE' }));
         notice = "Saved. Frames come from Connect's pictures of the camera again.";
       }
@@ -119,8 +132,8 @@
 <div class="source">
   <p class="inuse">
     In use:
-    {#if source}
-      <strong>RTSP address</strong> {source.rtsp_url}
+    {#if source?.saved}
+      <strong>RTSP stream</strong> {source.stream ?? ''}
     {:else}
       <strong>Connect's pictures of the camera</strong>
     {/if}
@@ -128,31 +141,43 @@
   <div class="row">
     <span>Picture source</span>
     <label><input type="radio" bind:group={mode} value="connect" /> Connect's pictures of the camera</label>
-    <label><input type="radio" bind:group={mode} value="rtsp" /> RTSP address</label>
+    <label><input type="radio" bind:group={mode} value="rtsp" /> RTSP stream</label>
   </div>
   {#if mode === 'rtsp'}
-    <label class="wide">
-      RTSP address
-      <input
-        type="text"
-        bind:value={rtspUrl}
-        onkeydown={(e) => {
-          if (e.key === 'Enter' && dirty && rtspUrl.trim()) save();
-        }}
-        placeholder="rtsp://user:password@192.0.2.10:554/live"
-        autocomplete="off"
-        spellcheck="false"
-      />
-    </label>
+    {#if source?.assigned}
+      <p>Assigned stream: <code>{source.stream}</code></p>
+    {:else}
+      <p class="err">{source?.problem ?? 'No RTSP stream is assigned to this printer.'}</p>
+      <p class="muted small">
+        An administrator assigns the stream on the extension's settings (Settings, Extensions): add
+        <code>{deviceId}=&lt;camera host&gt;/&lt;path&gt;</code> to <code>camera_streams</code>, for example
+        <code>{deviceId}=192.168.1.100/live</code> for a Buddy3D camera, and the camera host to
+        <code>camera_hosts</code>. Only port 554 is used.
+      </p>
+      <StreamHints printer={deviceId} />
+    {/if}
+    <div class="row">
+      <label>
+        User name
+        <input type="text" bind:value={user} autocomplete="off" spellcheck="false" placeholder="none" />
+      </label>
+      <label>
+        Password
+        <input type="password" bind:value={password} autocomplete="new-password" placeholder="none" />
+      </label>
+    </div>
     <p class="muted small">
-      For a camera that only streams RTSP. The module takes the frames itself with the server's ffmpeg, {when}.
-      A password shown as xxxxx is kept. The Buddy3D camera has none: rtsp://&lt;camera-ip&gt;/live, with its local
-      stream switched on in the Prusa app.
+      For a camera that only streams RTSP. The module takes the frames itself, {when}, from the stream the
+      administrator assigned; only the camera's login is set here. A saved user name or password is shown as
+      {mask}: leave it so to keep it. Leave both empty for a camera without a login, such as the Buddy3D camera
+      (its local stream switched on in the Prusa app). The login is Digest only.
     </p>
-    {#if source}
+    {#if source?.saved}
       <p class:err={!!source.last_error} class:ok={!source.last_error && !!source.last_frame}>
         {#if source.stopped}
-          Stopped: the camera refused the user name or password. Type them again and save.
+          Stopped: the camera refused the user name or password. Type them again and save{#if source.next_login}; the camera is asked again after {at(source.next_login)}{/if}.
+        {:else if source.next_login}
+          The camera refused a login: it is asked again after {at(source.next_login)}.
         {:else if source.last_error}
           Last attempt failed: {source.last_error}
         {:else if source.last_frame}
@@ -165,11 +190,11 @@
   {:else}
     <p class="muted small">
       Frames come from the pictures Connect records of the camera (its snapshot_every setting). A camera that only
-      streams RTSP has none: choose RTSP address for it.
+      streams RTSP has none: choose RTSP stream for it.
     </p>
   {/if}
   <div class="row">
-    <button onclick={save} disabled={busy || !dirty || (mode === 'rtsp' && !rtspUrl.trim())}>
+    <button onclick={save} disabled={busy || !dirty || (mode === 'rtsp' && !source?.assigned)}>
       Save picture source
     </button>
     {#if dirty}

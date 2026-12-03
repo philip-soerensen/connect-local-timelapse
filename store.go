@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,15 +25,19 @@ const (
 // source is the per-printer camera input the module captures from. The camera
 // is one the host itself snapshots (HTTP snapshot_url, RTSP stream_url, or
 // frames pushed to PUT /cameras/{id}/snapshot): the module saves frames out of the
-// camera.snapshot.captured events. The camera's own stream URL and snapshot
-// cadence are configured on the Timelapse tab through the host's camera API,
-// so the module process itself makes no outbound connections.
+// camera.snapshot.captured events, or, for a printer with an RTSP picture
+// source (feed.go), from the camera assigned to it in camera_hosts.
 type source struct {
 	Camera string `json:"camera"`
 	// Per-printer capture settings, set from the Timelapse tab. Zero means
 	// "use the built-in default" (10 s, 24 fps), never an invalid value.
 	FrameIntervalSec int `json:"frame_interval_seconds,omitempty"`
 	VideoFPS         int `json:"video_fps,omitempty"`
+	// CameraChecked records that the caller who saved this source was
+	// allowed to observe Camera. Only such a source may claim the snapshots
+	// of a camera that announces them without a printer (onSnapshot); it is
+	// never taken from a request body.
+	CameraChecked bool `json:"camera_checked,omitempty"`
 }
 
 // publicSource is what GET /sources may answer with, with the defaults
@@ -72,9 +77,35 @@ type session struct {
 	Started     time.Time `json:"started"`
 	Ended       time.Time `json:"ended,omitempty"`
 	Frames      int       `json:"frames"`
-	VideoBytes  int64     `json:"video_bytes,omitempty"`
-	Error       string    `json:"error,omitempty"`
+	// Stride and Offered thin a long recording: once it reaches max_frames,
+	// every other frame is dropped and only every Stride-th frame offered
+	// after that is kept, so a recording never holds more than max_frames
+	// frames and still covers the whole print.
+	Stride     int   `json:"stride,omitempty"`
+	Offered    int   `json:"offered,omitempty"`
+	VideoBytes int64 `json:"video_bytes,omitempty"`
+	// AssemblyTries counts the attempts to assemble the video. A recording
+	// whose assembly was cut short twice (the process stopped, for example
+	// out of memory) is not tried again at every start.
+	AssemblyTries int    `json:"assembly_tries,omitempty"`
+	Error         string `json:"error,omitempty"`
+	// Cameras are the Connect cameras the recording holds frames of
+	// (rtspCamera for the printer's RTSP source). A camera is a device of
+	// its own: the frames and the video are shown only to a caller who may
+	// observe every one of them, besides the printer. Only saveFrame adds
+	// to it.
+	Cameras []string `json:"cameras"`
 }
+
+// rtspCamera names the printer's RTSP source among a recording's cameras.
+// Its stream is the one the administrator assigned to the printer, so
+// observing the printer covers it.
+const rtspCamera = "rtsp"
+
+// unknownCamera stands for the cameras of a recording made before
+// recordings kept them: nobody may observe it, so such a recording's frames
+// are shown to nobody.
+const unknownCamera = "?"
 
 // videoURL is the module-relative path a client plays the video from.
 func (s session) videoURL() string {
@@ -96,6 +127,12 @@ type store struct {
 	sessions []session
 	sources  map[string]source // printer id -> camera input
 	seq      int64
+	// maxFrames caps the frames of one recording (the max_frames option);
+	// 0 is no cap.
+	maxFrames int
+	// closing holds the recordings whose video is being assembled; they
+	// take no more frames (closeForAssembly).
+	closing map[string]bool
 }
 
 func newStore(dataDir string) *store {
@@ -116,6 +153,14 @@ func (s *store) load() {
 	for i := range s.sessions {
 		if s.sessions[i].Seq > s.seq {
 			s.seq = s.sessions[i].Seq
+		}
+		if s.sessions[i].Cameras == nil {
+			// Made before recordings kept their cameras: which cameras its
+			// frames are of is not known.
+			s.sessions[i].Cameras = []string{}
+			if s.sessions[i].Frames > 0 || s.sessions[i].State == "recording" {
+				s.sessions[i].Cameras = []string{unknownCamera}
+			}
 		}
 	}
 	if raw, err := os.ReadFile(filepath.Join(s.dir, sourcesFile)); err == nil {
@@ -144,7 +189,7 @@ func (s *store) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(s.dir, sessionsFile), raw, 0o600)
+	return writeFileAtomic(filepath.Join(s.dir, sessionsFile), raw)
 }
 
 func (s *store) saveSourcesLocked() error {
@@ -155,7 +200,7 @@ func (s *store) saveSourcesLocked() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(s.dir, sourcesFile), raw, 0o600)
+	return writeFileAtomic(filepath.Join(s.dir, sourcesFile), raw)
 }
 
 // addSession creates the session record and its directory, and returns it.
@@ -175,6 +220,7 @@ func (s *store) addSession(printer, jobID, displayName, path string, started tim
 		Path:        path,
 		State:       "recording",
 		Started:     started,
+		Cameras:     []string{},
 	}
 	if err := os.MkdirAll(filepath.Join(s.dir, sessionsDir, sess.ID, framesDir), 0o700); err != nil {
 		return session{}, err
@@ -195,6 +241,9 @@ func (s *store) updateSession(sess session) error {
 	defer s.mu.Unlock()
 	for i := range s.sessions {
 		if s.sessions[i].ID == sess.ID {
+			// The cameras are the store's own record (saveFrame): a copy
+			// taken before the last frames came never shortens it.
+			sess.Cameras = s.sessions[i].Cameras
 			s.sessions[i] = sess
 			break
 		}
@@ -260,7 +309,7 @@ func (s *store) recordingSessions() []session {
 // leave a gap — ffmpeg's image2 demuxer stops at the first missing number in
 // a %09d pattern. The session must still be recording; a frame arriving after
 // settle (an in-flight grab finishing late) is refused, not written.
-func (s *store) saveFrame(sess session, jpeg []byte) (string, error) {
+func (s *store) saveFrame(sess session, jpeg []byte, camera string) (string, error) {
 	if s.dir == "" {
 		return "", fmt.Errorf("connect-timelapse: no data directory granted")
 	}
@@ -273,8 +322,14 @@ func (s *store) saveFrame(sess session, jpeg []byte) (string, error) {
 			break
 		}
 	}
-	if row < 0 || s.sessions[row].State != "recording" {
+	if row < 0 || s.sessions[row].State != "recording" || s.closing[sess.ID] {
 		return "", fmt.Errorf("connect-timelapse: session %s is not recording", sess.ID)
+	}
+	// A thinned recording keeps only every Stride-th frame offered.
+	stride := max(s.sessions[row].Stride, 1)
+	s.sessions[row].Offered++
+	if (s.sessions[row].Offered-1)%stride != 0 {
+		return "", s.saveLocked()
 	}
 	dir := filepath.Join(s.dir, sessionsDir, sess.ID, framesDir)
 	next := 1
@@ -290,11 +345,114 @@ func (s *store) saveFrame(sess session, jpeg []byte) (string, error) {
 	if err := os.WriteFile(path, jpeg, 0o600); err != nil {
 		return "", err // no counter advanced, so the next frame reuses this number
 	}
-	s.sessions[row].Frames = next
+	// Frames counts the frames on disk; their numbers may have gaps after a
+	// thinning until compactFrames closes them.
+	s.sessions[row].Frames++
+	if !slices.Contains(s.sessions[row].Cameras, camera) {
+		s.sessions[row].Cameras = append(s.sessions[row].Cameras, camera)
+	}
+	if s.maxFrames > 0 && s.sessions[row].Frames >= s.maxFrames {
+		kept, err := s.thinLocked(row, dir, next)
+		if err != nil {
+			_ = s.saveLocked()
+			return "", err
+		}
+		if !kept {
+			name = "" // this frame was one of those dropped
+		}
+	}
 	if err := s.saveLocked(); err != nil {
 		return "", err
 	}
 	return name, nil
+}
+
+// thinLocked halves a recording that reached max_frames: it keeps the 1st,
+// 3rd, 5th... frame on disk, deletes the others, and doubles the stride, so
+// the rest of the print is recorded at half the rate. It only deletes: the
+// frames are renumbered 1..k once, by compactFrames, right before ffmpeg
+// reads them, so a crash here leaves gaps that compaction closes, never a
+// clobbered frame. It answers whether the frame named last survived. s.mu
+// is held.
+func (s *store) thinLocked(row int, dir string, last int) (bool, error) {
+	seqs, err := frameSeqs(dir)
+	if err != nil {
+		return true, err
+	}
+	kept, lastKept := 0, false
+	for i, n := range seqs {
+		if i%2 == 0 {
+			kept++
+			if n == last {
+				lastKept = true
+			}
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, fmt.Sprintf("%09d.jpg", n))); err != nil && !os.IsNotExist(err) {
+			return true, err
+		}
+	}
+	s.sessions[row].Frames = kept
+	s.sessions[row].Stride = max(s.sessions[row].Stride, 1) * 2
+	return lastKept, nil
+}
+
+// frameSeqs lists the frame numbers in dir, ascending.
+func frameSeqs(dir string) ([]int, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var seqs []int
+	for _, e := range entries {
+		if n := frameSeqOf(e.Name()); n > 0 {
+			seqs = append(seqs, n)
+		}
+	}
+	sort.Ints(seqs)
+	return seqs, nil
+}
+
+// compactFrames renumbers the frames in dir 1..k in their order, so ffmpeg's
+// image2 input (which stops at the first missing number) reads all of them.
+// Ascending order: the target j+1 is never above the frame's own number,
+// and every number between belongs to a frame already moved, so a rename
+// never lands on a frame still to be moved. It runs after the recording
+// was closed (closeForAssembly), so nothing writes the directory meanwhile.
+func compactFrames(dir string) (int, error) {
+	seqs, err := frameSeqs(dir)
+	if err != nil {
+		return 0, err
+	}
+	for j, n := range seqs {
+		if n == j+1 {
+			continue
+		}
+		if err := os.Rename(filepath.Join(dir, fmt.Sprintf("%09d.jpg", n)), filepath.Join(dir, fmt.Sprintf("%09d.jpg", j+1))); err != nil {
+			return j, err
+		}
+	}
+	return len(seqs), nil
+}
+
+// setMaxFrames sets the max_frames cap.
+func (s *store) setMaxFrames(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.maxFrames = n
+}
+
+// closeForAssembly stops a recording from taking frames before its video is
+// assembled: a frame still on its way when the print ends is refused rather
+// than written, renamed or deleted under ffmpeg. A save already holding the
+// lock finishes first.
+func (s *store) closeForAssembly(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing == nil {
+		s.closing = map[string]bool{}
+	}
+	s.closing[id] = true
 }
 
 // frameSeqOf extracts the sequence number from a frame file name
@@ -368,19 +526,25 @@ func (s *store) prune(keep int) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var settled []session
+	// keep_prints applies to each printer on its own: the jobs of one
+	// printer never delete another printer's timelapses.
+	settled := map[string][]session{}
 	for _, sess := range s.sessions {
 		if sess.State != "recording" {
-			settled = append(settled, sess)
+			settled[sess.Printer] = append(settled[sess.Printer], sess)
 		}
 	}
-	sort.Slice(settled, func(i, j int) bool { return settled[i].Seq < settled[j].Seq })
-	if len(settled) <= keep {
-		return
-	}
 	drop := map[string]bool{}
-	for _, sess := range settled[:len(settled)-keep] {
-		drop[sess.ID] = true
+	for _, list := range settled {
+		sort.Slice(list, func(i, j int) bool { return list[i].Seq < list[j].Seq })
+		if len(list) > keep {
+			for _, sess := range list[:len(list)-keep] {
+				drop[sess.ID] = true
+			}
+		}
+	}
+	if len(drop) == 0 {
+		return
 	}
 	kept := s.sessions[:0]
 	for _, sess := range s.sessions {
@@ -395,15 +559,16 @@ func (s *store) prune(keep int) {
 	}
 }
 
-// setSource stores the camera input for one printer. An empty camera clears
-// it.
+// setSource stores the camera input for one printer. A source with no
+// camera and default settings clears it.
 func (s *store) setSource(printer string, src source) error {
 	if s.dir == "" {
 		return fmt.Errorf("connect-timelapse: no data directory granted")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if src.Camera == "" {
+	if src == (source{}) {
+		// Nothing but defaults: the printer has no source of its own.
 		delete(s.sources, printer)
 	} else {
 		s.sources[printer] = src
@@ -444,4 +609,14 @@ func shortID(id string) string {
 		return id[:12]
 	}
 	return id
+}
+
+// writeFileAtomic replaces path with data through a temporary file and a
+// rename, so a crash never leaves a torn index that would orphan recordings.
+func writeFileAtomic(path string, data []byte) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }

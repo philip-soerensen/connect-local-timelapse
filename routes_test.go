@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -148,14 +149,14 @@ func TestStatusCountsFramesFromStore(t *testing.T) {
 	a.cfgMu.Unlock()
 	// /status lists the recordings of the printers the caller may see, so the
 	// host has to answer yes for this one for the line to be there at all.
-	a.access = accessapi.NewClient(&fakeAccess{allowed: map[string]bool{"printer-1": true}})
+	a.access = accessapi.NewClient(&fakeAccess{allowed: map[string]bool{"printer-1": true, "cam": true}})
 
 	sess, err := st.addSession("printer-1", "job-1", "print", "", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 3; i++ {
-		if _, err := st.saveFrame(sess, []byte{0xFF, 0xD8, byte(i)}); err != nil {
+		if _, err := st.saveFrame(sess, []byte{0xFF, 0xD8, byte(i)}, "cam"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -452,6 +453,7 @@ func TestDeleteLeavesNoProbeAsking(t *testing.T) {
 	// A delete the caller may perform still works, so the refusal above is the
 	// permission and not a broken route.
 	f.access.operates["printer-b"] = true
+	f.access.allowed["printer-b"] = true
 	if rec := f.doMethod(t, http.MethodDelete, "/timelapses/"+theirs.ID, "user:ada"); rec.Code != http.StatusOK {
 		t.Errorf("deleting the caller's own record: code %d body %s", rec.Code, rec.Body.String())
 	}
@@ -515,13 +517,205 @@ func TestReadRoutesDenyWithoutCaller(t *testing.T) {
 	f.access.allowed["printer-a"] = true
 	sess := f.sessions["printer-a"][0]
 
-	if rec := f.do(t, "/timelapses/"+sess.ID, ""); rec.Code != http.StatusNotFound {
-		t.Errorf("a record for no caller: code %d, want 404", rec.Code)
+	for _, target := range []string{"/timelapses/" + sess.ID, "/timelapses", "/status", "/settings", "/config", "/sources", "/rtsp-sources"} {
+		if rec := f.do(t, target, ""); rec.Code != http.StatusForbidden {
+			t.Errorf("%s for no caller: code %d, want 403", target, rec.Code)
+		}
 	}
-	if rec := f.do(t, "/timelapses", ""); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"items":[]`) {
-		t.Errorf("the listing for no caller answers %d %s, want no records", rec.Code, rec.Body.String())
+	if rec := f.do(t, "/healthz", ""); rec.Code != http.StatusOK {
+		t.Errorf("/healthz for no caller: code %d", rec.Code)
 	}
 	if len(f.access.asked) != 0 {
 		t.Errorf("asked the host %+v about a request with no caller", f.access.asked)
+	}
+}
+
+// TestSourceCameraNeedsObserve: picking a camera for a printer needs observe
+// on that camera, not only operate on the printer; a printer-less camera's
+// snapshots go only to a source saved with that check.
+func TestSourceCameraNeedsObserve(t *testing.T) {
+	f := newReadFixture(t)
+	f.access.operates = map[string]bool{"printer-a": true}
+	f.access.allowed["cam-mine"] = true
+
+	post := func(body string) *httptest.ResponseRecorder {
+		t.Helper()
+		r, err := routesapi.Request{Method: "POST", Path: "/sources", Principal: "user:ada", Body: []byte(body)}.HTTP(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		f.app.routes(nil).ServeHTTP(rec, r)
+		return rec
+	}
+	// A camera the caller may not see is refused, whatever the body claims.
+	if rec := post(`{"printer":"printer-a","source":{"camera":"cam-theirs","camera_checked":true}}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("a camera the caller may not see: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, ok := f.store.sourceOf("printer-a"); ok {
+		t.Fatal("a refused source was stored")
+	}
+	if got := printersOfSnapshot(f.store, snapshotEvent{Camera: "cam-theirs"}); len(got) != 0 {
+		t.Fatalf("a printer-less snapshot of cam-theirs went to %q", got)
+	}
+	// A camera the caller may see is accepted and marked checked.
+	if rec := post(`{"printer":"printer-a","source":{"camera":"cam-mine"}}`); rec.Code != http.StatusOK {
+		t.Fatalf("own camera: %d %s", rec.Code, rec.Body.String())
+	}
+	if src, _ := f.store.sourceOf("printer-a"); !src.CameraChecked {
+		t.Fatal("the checked source is not marked")
+	}
+	if got := printersOfSnapshot(f.store, snapshotEvent{Camera: "cam-mine"}); !slices.Equal(got, []string{"printer-a"}) {
+		t.Fatalf("a printer-less snapshot of cam-mine went to %q", got)
+	}
+	// A second printer whose source names the same camera gets its frames
+	// too: saving it there takes nothing away from printer-a.
+	if err := f.store.setSource("printer-c", source{Camera: "cam-mine", CameraChecked: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := printersOfSnapshot(f.store, snapshotEvent{Camera: "cam-mine"}); !slices.Equal(got, []string{"printer-a", "printer-c"}) {
+		t.Fatalf("a printer-less snapshot of cam-mine went to %q", got)
+	}
+	// A source stored without the check (an earlier version) claims nothing.
+	if err := f.store.setSource("printer-b", source{Camera: "cam-old"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := printersOfSnapshot(f.store, snapshotEvent{Camera: "cam-old"}); len(got) != 0 {
+		t.Fatalf("an unchecked source claimed a printer-less snapshot: %q", got)
+	}
+	// A snapshot that names its printer goes there.
+	if got := printersOfSnapshot(f.store, snapshotEvent{Camera: "cam-old", Printer: "printer-b"}); !slices.Equal(got, []string{"printer-b"}) {
+		t.Fatalf("a snapshot naming its printer went to %q", got)
+	}
+	// No principal: refused without asking access.check.
+	before := len(f.access.asked)
+	r, _ := routesapi.Request{Method: "POST", Path: "/sources", Body: []byte(`{"printer":"printer-a","source":{"camera":"cam-mine"}}`)}.HTTP(context.Background())
+	rec := httptest.NewRecorder()
+	f.app.routes(nil).ServeHTTP(rec, r)
+	if rec.Code != http.StatusForbidden || len(f.access.asked) != before {
+		t.Fatalf("empty principal: %d, asked %d", rec.Code, len(f.access.asked)-before)
+	}
+}
+
+// TestSourcesHideCameraActivity: when a camera last sent a picture is shown
+// only to a caller who may observe that camera, not to every observer of the
+// printer.
+func TestSourcesHideCameraActivity(t *testing.T) {
+	f := newReadFixture(t)
+	f.access.allowed["printer-a"] = true
+	if err := f.store.setSource("printer-a", source{Camera: "cam-x", CameraChecked: true}); err != nil {
+		t.Fatal(err)
+	}
+	f.app.mu.Lock()
+	f.app.lastSnap["cam-x"] = time.Now()
+	f.app.mu.Unlock()
+	rec := f.do(t, "/sources?printer=printer-a", "user:ada")
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "last_snapshot_at") || strings.Contains(rec.Body.String(), "cam-x") {
+		t.Fatalf("camera activity shown to a caller who may not see the camera: %d %s", rec.Code, rec.Body.String())
+	}
+	f.access.allowed["cam-x"] = true
+	rec = f.do(t, "/sources?printer=printer-a", "user:ada")
+	if !strings.Contains(rec.Body.String(), "last_snapshot_at") {
+		t.Fatalf("camera activity hidden from a caller who may see the camera: %s", rec.Body.String())
+	}
+}
+
+// TestRecordsNeedTheirCameras: a recording is shown only to a caller who may
+// observe its printer and every camera it holds frames of; frames of the
+// printer's RTSP source need the printer alone, and a recording whose
+// cameras are not known is shown to nobody.
+func TestRecordsNeedTheirCameras(t *testing.T) {
+	f := newReadFixture(t)
+	f.access.allowed["printer-a"] = true
+	f.access.allowed["cam-mine"] = true
+	mk := func(cameras ...string) session {
+		t.Helper()
+		sess, err := f.store.addSession("printer-a", "job-"+strings.Join(cameras, "-"), "print", "", time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, cam := range cameras {
+			if _, err := f.store.saveFrame(sess, []byte{0xFF, 0xD8, byte(i)}, cam); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, _ := f.store.getSession(sess.ID)
+		got.State, got.VideoBytes = "done", 3
+		if err := os.WriteFile(filepath.Join(f.dir, sessionsDir, sess.ID, videoFile), []byte("mp4"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// A copy taken before the frames came never shortens the cameras.
+		stale := sess
+		stale.State, stale.VideoBytes = "done", 3
+		if err := f.store.updateSession(stale); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	mine, theirs, rtsp := mk("cam-mine"), mk("cam-mine", "cam-theirs"), mk(rtspCamera)
+	for _, c := range []struct {
+		sess session
+		want int
+	}{{mine, http.StatusOK}, {theirs, http.StatusNotFound}, {rtsp, http.StatusOK}} {
+		for _, target := range []string{"/timelapses/" + c.sess.ID, "/timelapses/" + c.sess.ID + "/video", "/timelapses/" + c.sess.ID + "/frames/000000001.jpg"} {
+			if rec := f.do(t, target, "user:ada"); rec.Code != c.want && !(c.want == http.StatusOK && rec.Code == http.StatusPartialContent) {
+				t.Errorf("%s (cameras %v): %d, want %d", target, c.sess.Cameras, rec.Code, c.want)
+			}
+		}
+	}
+	rec := f.do(t, "/timelapses", "user:ada")
+	if strings.Contains(rec.Body.String(), theirs.ID) || !strings.Contains(rec.Body.String(), mine.ID) || !strings.Contains(rec.Body.String(), rtsp.ID) {
+		t.Errorf("the listing does not follow the cameras: %s", rec.Body.String())
+	}
+	if rec := f.doMethod(t, http.MethodDelete, "/timelapses/"+theirs.ID, "user:ada"); rec.Code != http.StatusNotFound {
+		t.Errorf("deleting a record of a camera the caller may not see: %d", rec.Code)
+	}
+
+	// A recording made before recordings kept their cameras.
+	legacy := `[{"id":"000009_old","seq":9,"printer":"printer-a","job_id":"old","state":"done","frames":4,"started":"2026-01-01T00:00:00Z"}]`
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, sessionsDir, "000009_old"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, sessionsFile), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old, ok := newStore(dir).getSession("000009_old")
+	if !ok || !slices.Equal(old.Cameras, []string{unknownCamera}) {
+		t.Fatalf("a recording of unknown cameras = %+v", old)
+	}
+	if f.app.callerAccessFor(moduleRequest(t, http.MethodGet, "/", "user:ada")).maySeeSession(context.Background(), old) {
+		t.Error("a recording of unknown cameras is shown")
+	}
+}
+
+// TestSourceIntervalFloor: a printer's frame interval is 0 (the default) or
+// at least minFrameInterval, so one printer cannot take the RTSP grabs every
+// printer shares.
+func TestSourceIntervalFloor(t *testing.T) {
+	f := newReadFixture(t)
+	f.access.operates = map[string]bool{"printer-a": true}
+	for body, want := range map[string]int{
+		`{"printer":"printer-a","source":{"frame_interval_seconds":1}}`:  http.StatusBadRequest,
+		`{"printer":"printer-a","source":{"frame_interval_seconds":4}}`:  http.StatusBadRequest,
+		`{"printer":"printer-a","source":{"frame_interval_seconds":5}}`:  http.StatusOK,
+		`{"printer":"printer-a","source":{"frame_interval_seconds":0}}`:  http.StatusOK,
+		`{"printer":"printer-a","source":{"frame_interval_seconds":-1}}`: http.StatusBadRequest,
+	} {
+		r, err := routesapi.Request{Method: "POST", Path: "/sources", Principal: "user:ada", Body: []byte(body)}.HTTP(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		f.app.routes(nil).ServeHTTP(rec, r)
+		if rec.Code != want {
+			t.Errorf("%s: %d, want %d (%s)", body, rec.Code, want, rec.Body.String())
+		}
+	}
+	if err := f.store.setSource("printer-a", source{FrameIntervalSec: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.app.intervalFor("printer-a"); got != minFrameInterval*time.Second {
+		t.Errorf("a stored 1 s interval is used as %v", got)
 	}
 }

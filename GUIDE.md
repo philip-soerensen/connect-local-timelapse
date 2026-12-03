@@ -87,7 +87,7 @@ core:
 Restart the service (`sudo systemctl restart prusa-connect`), reload the
 Extensions page: a "Timelapse" card appears showing version and the permissions
 it asks for (`observe`, `read_storage`, and one egress entry: RTSP to the
-cameras set as a printer's picture source). Click install and approve — that writes the declaration and the
+camera hosts listed in `camera_hosts`). Click install and approve — that writes the declaration and the
 grants (viewer role for `observe`/`read_storage`, plus the data directory) and
 switches the instance on. The release directory is re-read on each listing, so
 dropping a rebuilt release (higher `version`) into the same directory turns
@@ -219,9 +219,9 @@ job.settled ──► ffmpeg assembles frames/ → video.mp4 ──► publish
   **Picture source** is either Connect's pictures of the camera (pick the
   camera and its `snapshot every`; saving writes `snapshot_every` and
   `snapshot_storage: local` through `PUT /api/v1/cameras/{name}`, so Connect
-  records the pictures), or an **RTSP address** (e.g.
-  `rtsp://192.0.2.10/live`) that the module pulls one JPEG per frame interval
-  from with the server's ffmpeg, only while the printer records. Cameras that
+  records the pictures), or the **RTSP stream** an administrator assigned to
+  the printer in `camera_streams` (see below), which the module reads one
+  keyframe per frame interval from, only while the printer records. Cameras that
   push photos (`PUT /api/v1/cameras/{id}/snapshot`) or serve an HTTP
   `snapshot_url` use the first; RTSP-only cameras the second.
 - **ffmpeg is required on the server** to assemble the videos
@@ -233,9 +233,11 @@ job.settled ──► ffmpeg assembles frames/ → video.mp4 ──► publish
 - Videos are served from the module's routes with HTTP Range support in
   chunks of at most 512 KiB, because one module answer carries at most 1 MiB;
   the tab's `<video>` player works as usual.
-- Assembly runs ffmpeg with `-threads 2` and the module's memory budget is
-  1024 MiB: x264 at camera resolutions with default threading exceeds 256 MiB,
-  which made the host kill the instance mid-assembly (over-memory).
+- Every frame is decoded and saved again as a JPEG of the module's own
+  making, after its size is checked (at most 4096 pixels a side, 4096 by 2160
+  in all). Assembly decodes with one thread, fits every picture inside 1920
+  by 1080 and encodes with `-threads 2`; measured, 4K frames take ffmpeg about
+  300 MB, inside the module's 1024 MiB memory budget.
 
 ## Settings (instance config block / Settings → Extensions)
 
@@ -245,10 +247,13 @@ job.settled ──► ffmpeg assembles frames/ → video.mp4 ──► publish
 | `video_crf` | `23` | x264 quality (0 lossless … 51 worst) |
 | `keep_prints` | `5` | how many finished prints are retained |
 | `max_frame_bytes` | `8388608` | largest frame read (bytes) |
+| `max_frames` | `3600` | most frames one recording keeps; a longer print is thinned |
+| `camera_hosts` | empty | the hosts RTSP streams may be on (the declared egress) |
+| `camera_streams` | empty | `<printer-id>=<host>/<path>` entries: each printer's RTSP stream |
 
 ## Per-printer settings (Timelapse tab only)
 
-`frame_interval_seconds` (default 10) and `video_fps` (default 24) are **not**
+`frame_interval_seconds` (default 10, at least 5) and `video_fps` (default 24) are **not**
 global options: each printer's values are set on its Timelapse tab and stored
 in the module's data directory (`POST /sources`), falling back to the
 built-in defaults for printers without a saved row.
@@ -258,30 +263,56 @@ built-in defaults for printers without a saved row.
 The module asks for `observe` (read devices, subscribe to the event stream)
 and `read_storage` (read stored camera snapshots), and only *asks about*
 `operate` from its routes to authorize a caller's write (e.g. picking the
-camera or deleting a timelapse of a printer the caller may operate, or setting
-a printer's RTSP picture source). It never operates anything itself, so
-`operate` is under `checks` only. Its one egress entry is RTSP (ports 554/322)
-from the process to the camera set as a printer's picture source, at the host
-a person who may operate that printer typed, optionally limited by
-`camera_hosts`.
+camera or deleting a timelapse of a printer the caller may operate, or turning
+a printer's RTSP picture source on). It never operates anything itself, so
+`operate` is under `checks` only. Its one egress entry is RTSP (port 554)
+from the process to the hosts listed in `camera_hosts`.
+
+Every read route asks whether the caller may observe the printer, and for a
+recording every Connect camera it holds frames of: a camera is a device of
+its own, whose grants an administrator may withdraw apart from the
+printer's. Frames of the printer's RTSP stream need the printer alone, since
+the administrator assigned that stream to it. Every route but `/healthz`
+refuses a request that names no caller.
 
 ## Cameras that only stream RTSP
 
-Since 0.4.0 a printer can have an **RTSP picture source**. The module pulls one
-JPEG per frame interval from that address with the server's ffmpeg while the
-printer records, and saves it straight into the recording; nothing is handed to
-Connect, so it needs no permission on the printer or the camera. The addresses
-are kept in `rtsp-sources.json` in the module's data directory; a camera that
-refuses the password is not asked again until a new one is saved, and other
-failures back off up to 5 minutes. A printer with an RTSP source ignores
-Connect's snapshots.
+A printer can take its frames from an **RTSP stream**. An administrator
+assigns each printer its stream on the extension's settings (Settings,
+Extensions):
+
+```yaml
+camera_hosts: 192.168.1.100
+camera_streams: <printer-id>=192.168.1.100/live
+```
+
+Several entries are comma-separated. A stream is `<host>/<path>` (or
+`<host>:554/<path>`, or a full `rtsp://` address) with no user name or
+password; its host must be in `camera_hosts`. On the printer's Timelapse tab,
+a person who may operate the printer then chooses **RTSP stream** and types
+the camera's user name and password (both empty for a camera without a login,
+such as the Buddy3D camera with its local stream switched on in the Prusa
+app). Nobody picks a host or a path on a tab.
+
+While the printer records, the module reads the stream itself (RTSP over TCP
+to that host on port 554, Digest login only, following no redirect), has
+ffmpeg decode one keyframe per frame interval from a pipe, and saves the
+frame into the recording; nothing is handed to Connect, so it needs no
+permission on the printer or the camera. The user names and passwords are
+kept in `rtsp-sources.json` in the module's data directory and are shown
+only as `xxxxx`. A camera that refuses the login is not asked again until
+other credentials are saved, and then, while the extension runs, not within
+five minutes of the refusal;
+other failures back off up to 5 minutes. A printer with an RTSP source
+ignores Connect's snapshots.
 
 ## Events
 
-`<namespace>/timelapse.ready` (endpoint `ready`), routing key = the printer
-id, payload: `{printer, job_id, session, timelapse, video, frames,
-video_bytes, outcome, display_name, started, ended}` — published once per
-print when the video has been assembled.
+`<namespace>/timelapse.ready` (endpoint `ready`), payload `{"ready":
+"timelapse"}` — published once per print when the video has been assembled.
+The host delivers a module's events to every viewer of the module, so the
+event names no printer, record or time; `GET /timelapses` answers which
+recordings the caller may see.
 
 ## Routes
 
@@ -289,6 +320,9 @@ Mounted at `/api/v1/modules/<namespace>/`; see `openapi.json`:
 
 - `GET /healthz`, `GET /status`, `GET /settings`, `GET /config`
 - `GET/POST /sources` — per-printer camera input (the camera name)
+- `GET /rtsp-sources`, `GET/POST/DELETE /rtsp-sources/{printer}` — a printer's
+  RTSP picture source: its assigned stream (shown masked) and the camera's
+  login (`{user, password}`, shown as `xxxxx`)
 - `GET /timelapses`, `GET /timelapses/{id}`, `DELETE /timelapses/{id}`
 - `GET /timelapses/{id}/video`, `GET /timelapses/{id}/frames/{name}` (ranged)
 

@@ -7,9 +7,9 @@
 
 name: connect-timelapse
 title: Timelapse
-summary: 'Records a timelapse video of every print: while a printer prints, one frame per interval is saved, from the camera pictures Connect records or, for a camera that only streams RTSP such as the Buddy3D camera, from its RTSP stream with ffmpeg on the server. At the end the frames become one MP4 via ffmpeg. The "Timelapse" tab on each printer page sets the picture source and shows the recordings. Keeps the last keep_prints prints.'
+summary: 'Records a timelapse video of every print: while a printer prints, one frame per interval is saved, from the camera pictures Connect records or, for a camera that only streams RTSP such as the Buddy3D camera, from the RTSP stream an administrator assigns to the printer, decoded with ffmpeg on the server. At the end the frames become one MP4 via ffmpeg. The "Timelapse" tab on each printer page sets the picture source and shows the recordings. Keeps the last keep_prints prints.'
 kind: sink
-version: 0.4.2
+version: 0.4.4
 license: MIT
 # The plugin wire major the process half speaks.
 contract_major: 1
@@ -24,8 +24,10 @@ openapi: openapi.json
 #
 # The read routes ask access.check whether the *caller* may observe the
 # printer (GET /sources, /status, /timelapses, one timelapse, its video and
-# its frames, /rtsp-sources; listings leave the other printers out, and a
-# stored record of another printer answers as one this module does not hold).
+# its frames, /rtsp-sources), and, for a recording, every camera it holds
+# frames of: a camera is a device of its own. Listings leave out what the
+# caller may not see, and such a stored record answers as one this module
+# does not hold. Every route but /healthz refuses a request with no caller.
 # `observe` stays here and not under `checks`: the manifest refuses an action
 # named under both keys (sdk/manifest readRequests), and access.check answers
 # about an action of either list.
@@ -35,34 +37,50 @@ permissions:
 
 # The actions the module only asks access.check about, without being allowed
 # to take them itself: whether the *caller* may operate a printer, for picking
-# its camera, setting its RTSP picture source and deleting its timelapses.
+# its camera, turning its RTSP picture source on or off and deleting its
+# timelapses.
 # The module itself never operates anything.
 checks:
   - operate
 
-# Outbound connections. For a printer whose picture source is an RTSP address,
-# the process pulls one frame per interval while the printer records, with the
-# server's ffmpeg, from the host a person who may operate that printer typed on
-# its Timelapse tab. `camera_hosts` lists the hosts the operator allows; empty
-# allows the typed host. Nothing else leaves the server.
+# Outbound connections. For a printer whose picture source is RTSP, the
+# process takes one frame per interval (at least 5 s) while the printer
+# records, from the one stream the administrator assigned to it in
+# `camera_streams` (<printer-id>=<host>/<path> entries), on a host listed in
+# `camera_hosts`. Nobody else picks a host or a path: a person who may
+# operate the printer only turns the source on and types the camera's user
+# name and password. For each frame this process speaks RTSP itself, over
+# TCP only, logs in with Digest only, and connects only to that host on port
+# 554: a redirect to another host or port, or a stream description that
+# names another one, cannot connect, and loopback, link-local, NAT64 and
+# cloud-metadata addresses are refused at connect time (after DNS). ffmpeg
+# only decodes one keyframe it reads from a pipe; it opens no connection and
+# no address or credential is on its command line.
+# Nothing else leaves the server.
 egress:
   - option: camera_hosts
     from: process
-    ports: [554, 322]
-    why: Take one frame per interval, while a printer records, from the RTSP stream set as that printer's picture source, with the server's ffmpeg.
-    sends: An RTSP session, with the user name and password typed for that camera, to the camera's host.
+    ports: [554]
+    why: Take one frame per interval, while a printer records, from the RTSP stream camera_streams assigns to that printer, on a host listed here; one connection, no redirect followed.
+    sends: An RTSP session, with a Digest login made from the user name and password typed for that printer's camera, to the camera's host.
 
 # The endpoints this instance may publish on. `ready` publishes event type
-# <namespace>/timelapse.ready when one print's video has been assembled.
+# <namespace>/timelapse.ready when one print's video has been assembled. The
+# host delivers a module's events to every viewer of the module, whatever
+# printers they may see, so the event names no printer, print, record or
+# time: it only says that a timelapse is ready. The records are read from GET
+# /timelapses, which checks the caller.
 events:
   ready: timelapse.ready
 
 # A writable directory for the saved frames and assembled videos (granted at
 # install), and a memory budget: ffmpeg runs as a child process when a video
-# is assembled, and its memory counts toward the budget. x264 at camera
-# resolutions (1080p and up) with default threading easily exceeds 256 MiB,
-# which got the instance killed as over-memory mid-assembly; 1024 MiB plus
-# the -threads 2 cap in ffmpegAssemble leaves ample headroom.
+# is assembled, and its memory counts toward the budget. Every saved frame is
+# re-encoded by the module after its size is checked (at most 4096 pixels a
+# side, 4096 by 2160 in all), and assembly fits each picture inside 1920 by
+# 1080 with one decoder thread: measured, 4K landscape frames take ffmpeg
+# about 300 MB and portrait ones about 170 MB. An RTSP grab of an ordinary
+# 4K keyframe takes ffmpeg about 110 to 200 MB, and at most two run at once.
 needs:
   data: true
   memory_mib: 1024
@@ -82,15 +100,23 @@ options:
   - key: keep_prints
     type: int
     default: "5"
-    summary: How many finished prints are kept, frames and video included. Older records are deleted when a new one is assembled.
+    summary: How many finished prints are kept for each printer, frames and video included (1 to 50). A printer's older records are deleted when a new one of it is assembled.
   - key: max_frame_bytes
     type: int
     default: "8388608"
-    summary: Largest camera frame, in bytes, the module will read (the host caps pushed frames at 8 MiB).
+    summary: Largest camera frame, in bytes, the module will read (1024 to 8388608; the host caps pushed frames at 8 MiB). A frame must also declare at most 4096 pixels a side and 4096 by 2160 in all.
+  - key: max_frames
+    type: int
+    default: "3600"
+    summary: Most frames one recording keeps (100 to 20000). A print that reaches it is thinned instead of growing - every other frame is dropped and the capture rate halves, again each time the limit is reached - so the timelapse still covers the whole print and the disk use stays bounded.
   - key: camera_hosts
     type: string
     default: ""
-    summary: Optional comma-separated allowlist of the RTSP camera hosts this module may pull frames from. Empty allows the host typed as a printer's RTSP picture source by a person who may operate that printer. Declared as egress above.
+    summary: "The hosts RTSP cameras may be on, comma-separated host names or IP addresses: the egress declared above. A stream in camera_streams must be on one of them; empty (the default) allows none."
+  - key: camera_streams
+    type: string
+    default: ""
+    summary: "Assigns each printer its RTSP stream: comma-separated <printer-id>=<host>/<path> entries, such as <printer-id>=192.168.1.100/live for a Buddy3D camera, on port 554 (or <host>:554), with no user name or password (the printer's operator types those on its Timelapse tab). The host must be in camera_hosts. A printer's frames come only from the stream assigned to it, so its operator cannot use another printer's camera; a printer with none (the default) has no RTSP source."
 # The browser half: a tab titled "Timelapse" on every printer's page. The
 # built bundle lives under ui/ in the release.
 ui:

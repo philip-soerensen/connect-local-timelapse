@@ -1,14 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	jpegpkg "image/jpeg"
 	"io"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -72,9 +75,13 @@ func newApp() *app {
 			_, recording := a.active[printer]
 			return recording
 		},
+		// The source pulls at the printer's frame interval; a thinned
+		// recording drops what it does not keep (store.saveFrame), the same
+		// as for Connect's snapshots, so both are thinned once.
 		interval: func(printer string) time.Duration { return a.intervalFor(printer) },
-		frame:    func(ctx context.Context, printer string, jpeg []byte) { a.keepFrame(ctx, printer, jpeg, "rtsp") },
+		frame:    func(ctx context.Context, printer string, jpeg []byte) { a.keepFrame(ctx, printer, jpeg, rtspCamera) },
 		hosts:    func() []string { return splitHosts(a.settings.load().CameraHosts) },
+		streams:  func() []string { return splitHosts(a.settings.load().CameraStreams) },
 	})
 	return a
 }
@@ -118,7 +125,9 @@ type heldSettings struct {
 	VideoCRF      *int   `json:"video_crf"`
 	KeepPrints    *int   `json:"keep_prints"`
 	MaxFrameBytes *int64 `json:"max_frame_bytes"`
+	MaxFrames     *int   `json:"max_frames"`
 	CameraHosts   string `json:"camera_hosts"`
+	CameraStreams string `json:"camera_streams"`
 }
 
 // configure answers plugin.configure. The host sends the manifest's defaults
@@ -137,21 +146,32 @@ func (a *app) configure(ctx context.Context, held heldSettings, dataDir string) 
 	if held.MaxFrameBytes != nil {
 		cfg.MaxFrameBytes = *held.MaxFrameBytes
 	}
+	if held.MaxFrames != nil {
+		cfg.MaxFrames = *held.MaxFrames
+	}
 	cfg.CameraHosts = held.CameraHosts
+	cfg.CameraStreams = held.CameraStreams
 	if err := cfg.validate(); err != nil {
 		return err
 	}
 	a.settings.held.Store(cfg)
-	store := newStore(dataDir)
+	// A reconfigure keeps the store of the same data directory: a new one
+	// would drop which recordings are closing for assembly.
+	a.cfgMu.RLock()
+	store := a.store
+	same := store != nil && a.dataDir == dataDir
+	a.cfgMu.RUnlock()
+	if !same {
+		store = newStore(dataDir)
+	}
+	store.setMaxFrames(cfg.MaxFrames)
 	a.cfgMu.Lock()
 	a.dataDir = dataDir
 	a.store = store
-	// Resolve ffmpeg once, inside the same critical section: /status reads
-	// ffmpegPath on other goroutines.
-	if p, err := exec.LookPath("ffmpeg"); err == nil {
-		ffmpegPath = p
-	}
 	a.cfgMu.Unlock()
+	if p, err := exec.LookPath("ffmpeg"); err == nil {
+		setFFmpegPath(p)
+	}
 	a.rtsp.load(dataDir)
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		slog.WarnContext(ctx, "ffmpeg not found; frames will still be recorded but videos cannot be assembled (install ffmpeg on the server)")
@@ -391,13 +411,38 @@ func (a *app) assembleAndFinish(ctx context.Context, sess session, outcome strin
 			}
 		}
 	}()
+	// No frame still on its way may land in the directory from here on.
+	store.closeForAssembly(sess.ID)
+	// Count the attempt before ffmpeg runs: an assembly the process did not
+	// survive (out of memory) is not tried again at every start.
+	if cur, ok := store.getSession(sess.ID); ok {
+		sess.AssemblyTries = cur.AssemblyTries
+	}
+	sess.AssemblyTries++
+	if err := store.updateSession(sess); err != nil {
+		slog.WarnContext(ctx, "the session record could not be saved", "session", sess.ID, "error", err)
+	}
+	if sess.AssemblyTries > 2 {
+		sess.State = "failed"
+		sess.Outcome, sess.Ended = outcome, ended
+		sess.Error = "the video could not be assembled: the last two attempts did not finish"
+		if err := store.updateSession(sess); err != nil {
+			slog.WarnContext(ctx, "the session record could not be saved", "session", sess.ID, "error", err)
+		}
+		return
+	}
 	a.settleMu.Lock()
 	defer a.settleMu.Unlock()
 	sess.Outcome = outcome
 	sess.Ended = ended
-	// Count the frames actually on disk, so the record matches what ffmpeg
-	// reads; fall back to the stored counter if the directory cannot be read.
+	// Renumber the frames 1..n: a thinned recording has gaps, and ffmpeg's
+	// image2 input stops at the first one. Then count what is on disk, so
+	// the record matches what ffmpeg reads; fall back to the stored counter
+	// if the directory cannot be read.
 	framesDir := filepath.Join(a.getDataDir(), sessionsDir, sess.ID, framesDir)
+	if _, err := compactFrames(framesDir); err != nil && !os.IsNotExist(err) {
+		slog.WarnContext(ctx, "the frames could not be renumbered", "session", sess.ID, "error", err)
+	}
 	frames, err := countFrames(framesDir)
 	if err != nil {
 		slog.WarnContext(ctx, "the frames directory could not be read; using the stored count", "session", sess.ID, "error", err)
@@ -410,8 +455,10 @@ func (a *app) assembleAndFinish(ctx context.Context, sess session, outcome strin
 		// If the operator picked a camera and nothing ever matched it, say
 		// so instead of a bare "empty": the usual cause is a typo'd name or
 		// a camera the server does not record snapshots of.
-		if src, ok := store.sourceOf(sess.Printer); ok && src.Camera != "" {
-			sess.Error = fmt.Sprintf("no snapshot from camera %q arrived during the print: Connect records a camera's pictures only when its settings carry snapshot_every, and a camera that only streams RTSP (such as the Buddy3D camera) has none: give the printer an RTSP picture source on the Timelapse tab", src.Camera)
+		if src, ok := store.sourceOf(sess.Printer); ok && src.Camera != "" && !src.CameraChecked && !a.rtsp.has(sess.Printer) {
+			sess.Error = "no snapshot from the printer's camera arrived during the print. If the camera sends its snapshots without a printer, save this printer's camera again on the Timelapse tab: a source saved by an earlier version takes only snapshots that name this printer"
+		} else if ok && src.Camera != "" {
+			sess.Error = "no snapshot from the printer's camera arrived during the print: Connect records a camera's pictures only when its settings carry snapshot_every, and a camera that only streams RTSP (such as the Buddy3D camera) has none: give the printer an RTSP picture source on the Timelapse tab"
 		}
 		slog.InfoContext(ctx, "recording ended with no frames", "printer", sess.Printer, "session", sess.ID)
 	default:
@@ -419,7 +466,7 @@ func (a *app) assembleAndFinish(ctx context.Context, sess session, outcome strin
 		out := filepath.Join(a.getDataDir(), sessionsDir, sess.ID, videoFile)
 		if err := ffmpegAssemble(ctx, framesDir, out, a.fpsFor(sess.Printer), cfg.VideoCRF); err != nil {
 			sess.State = "failed"
-			sess.Error = truncate(err.Error(), 500)
+			sess.Error = truncate(a.publicError(err), 500)
 			slog.WarnContext(ctx, "the timelapse could not be assembled", "printer", sess.Printer, "session", sess.ID, "error", err)
 		} else if info, err := os.Stat(out); err == nil {
 			sess.State = "done"
@@ -428,28 +475,21 @@ func (a *app) assembleAndFinish(ctx context.Context, sess session, outcome strin
 				"frames", sess.Frames, "bytes", sess.VideoBytes, "outcome", outcome)
 		} else {
 			sess.State = "failed"
-			sess.Error = truncate(err.Error(), 500)
+			sess.Error = truncate(a.publicError(err), 500)
 		}
 	}
 	if err := store.updateSession(sess); err != nil {
 		slog.WarnContext(ctx, "the session record could not be saved", "session", sess.ID, "error", err)
 	}
 	if sess.State == "done" {
-		payload := map[string]any{
-			"printer":      sess.Printer,
-			"job_id":       sess.JobID,
-			"session":      sess.ID,
-			"timelapse":    "/timelapses/" + sess.ID,
-			"video":        sess.videoURL(),
-			"frames":       sess.Frames,
-			"video_bytes":  sess.VideoBytes,
-			"outcome":      outcome,
-			"display_name": sess.DisplayName,
-			"started":      sess.Started.UTC(),
-			"ended":        sess.Ended.UTC(),
-		}
+		// The host delivers a module's events to every viewer of the
+		// module, whatever printers they may see, so the event names no
+		// printer, print, recording or time: it only says that a timelapse
+		// is ready. Which one is read from GET /timelapses, which checks the
+		// caller.
+		payload := map[string]any{"ready": "timelapse"}
 		if a.conn != nil {
-			if err := busapi.NewClient(a.conn).Emit(ctx, "ready", sess.Printer, payload); err != nil {
+			if err := busapi.NewClient(a.conn).Emit(ctx, "ready", "", payload); err != nil {
 				slog.WarnContext(ctx, "the ready event could not be published", "error", err)
 			}
 		}
@@ -458,8 +498,13 @@ func (a *app) assembleAndFinish(ctx context.Context, sess session, outcome strin
 	store.prune(cfg.KeepPrints)
 }
 
+// minFrameInterval is the shortest capture interval a printer may have: a
+// printer's operator cannot take the RTSP grabs every printer shares.
+const minFrameInterval = 5
+
 // intervalFor is the capture interval of one printer: the per-printer value
-// saved from the Timelapse tab, or the built-in default when it has none.
+// saved from the Timelapse tab, or the built-in default when it has none,
+// and never under minFrameInterval.
 func (a *app) intervalFor(printer string) time.Duration {
 	n := a.settings.load().FrameIntervalSec
 	if s := a.getStore(); s != nil {
@@ -467,7 +512,7 @@ func (a *app) intervalFor(printer string) time.Duration {
 			n = src.FrameIntervalSec
 		}
 	}
-	return time.Duration(n) * time.Second
+	return time.Duration(max(n, minFrameInterval)) * time.Second
 }
 
 // fpsFor is the assembled video's frame rate for one printer, same fallback.
@@ -528,20 +573,17 @@ func (a *app) onSnapshot(ctx context.Context, files *storageapi.Client, snap sna
 	if !cfg.Enabled {
 		return
 	}
-	printer := snap.Printer
-	if printer == "" {
-		// The event carries no printer: attribute the camera through the
-		// configured sources (camera -> printer).
-		for p, src := range store.allSources() {
-			if src.Camera == snap.Camera {
-				printer = p
-				break
-			}
-		}
-	}
-	if printer == "" {
+	printers := printersOfSnapshot(store, snap)
+	if len(printers) == 0 {
 		return // cannot attribute the camera to a printer
 	}
+	for _, printer := range printers {
+		a.snapshotFor(ctx, files, store, cfg, printer, snap)
+	}
+}
+
+// snapshotFor saves one stored snapshot into one printer's recording.
+func (a *app) snapshotFor(ctx context.Context, files *storageapi.Client, store *store, cfg config, printer string, snap snapshotEvent) {
 	if a.rtsp.has(printer) {
 		return // that printer's frames come from its RTSP source
 	}
@@ -588,11 +630,46 @@ func (a *app) onSnapshot(ctx context.Context, files *storageapi.Client, snap sna
 	a.keepFrame(ctx, printer, buf, snap.Camera)
 }
 
+// publicError is err as the routes show it: without the server's data path.
+func (a *app) publicError(err error) string {
+	msg := err.Error()
+	if dir := a.getDataDir(); dir != "" {
+		msg = strings.ReplaceAll(msg, dir, "<data>")
+	}
+	return msg
+}
+
+// printersOfSnapshot are the printers a snapshot belongs to: the one the
+// event names, or, for a camera that announces snapshots without a printer,
+// every printer whose source names that camera. Only a source saved by a
+// caller who was allowed to observe the camera takes its snapshots (POST
+// /sources checks it); one saved before that check, or with none, takes
+// nothing. Every such printer gets the frames, so saving a camera on one
+// printer never takes it away from another; who may see them is decided
+// when they are read (maySeeSession).
+func printersOfSnapshot(store *store, snap snapshotEvent) []string {
+	if snap.Printer != "" {
+		return []string{snap.Printer}
+	}
+	var out []string
+	for p, src := range store.allSources() {
+		if src.Camera == snap.Camera && src.CameraChecked {
+			out = append(out, p)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // keepFrame saves one frame into the printer's recording, if it records.
 // from names where it came from, for the log: a camera, or "rtsp".
 func (a *app) keepFrame(ctx context.Context, printer string, jpeg []byte, from string) {
 	store := a.getStore()
-	if store == nil || len(jpeg) == 0 || int64(len(jpeg)) > a.settings.load().MaxFrameBytes {
+	if store == nil || len(jpeg) < 3 || int64(len(jpeg)) > a.settings.load().MaxFrameBytes {
+		return
+	}
+	if jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
+		slog.WarnContext(ctx, "a frame is not a JPEG; not saved", "printer", printer, "from", from)
 		return
 	}
 	a.mu.Lock()
@@ -601,15 +678,25 @@ func (a *app) keepFrame(ctx context.Context, printer string, jpeg []byte, from s
 	if !ok {
 		return
 	}
-	if _, err := store.saveFrame(act.sess, jpeg); err != nil {
+	clean, err := reencodeFrame(jpeg)
+	if err != nil {
+		slog.WarnContext(ctx, "a frame is not a JPEG of a size this module keeps; not saved", "printer", printer, "from", from)
+		return
+	}
+	name, err := store.saveFrame(act.sess, clean, from)
+	if err != nil {
 		slog.WarnContext(ctx, "a frame could not be saved", "printer", printer, "error", err)
+		return
+	}
+	if name == "" {
+		slog.DebugContext(ctx, "frame skipped: the recording is thinned to stay under max_frames", "printer", printer, "session", act.sess.ID)
 		return
 	}
 	slog.DebugContext(ctx, "frame saved", "printer", printer, "from", from, "session", act.sess.ID)
 }
 
-// setSource validates and persists the camera input for one printer. An
-// empty camera clears the source.
+// setSource validates and persists the camera input for one printer. A
+// source with no camera and default settings clears it.
 func (a *app) setSource(ctx context.Context, printer string, src source) error {
 	store := a.getStore()
 	if store == nil {
@@ -640,4 +727,32 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return string(r[:n]) + "…"
+}
+
+// reencodeFrame decodes one frame and encodes it again, so what is saved is
+// one JPEG this process made, of a size checked before decoding: whatever
+// else the camera's file held (a second image after the first, which ffmpeg
+// would read, or data after the end) is gone. A small file may declare a
+// huge picture, which the decoder would try to hold: it is refused first.
+func reencodeFrame(raw []byte) ([]byte, error) {
+	conf, err := jpegpkg.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	if err := checkSize(conf.Width, conf.Height); err != nil {
+		return nil, err
+	}
+	img, err := jpegpkg.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	b := img.Bounds()
+	if checkSize(b.Dx(), b.Dy()) != nil {
+		return nil, errTooLarge
+	}
+	var out bytes.Buffer
+	if err := jpegpkg.Encode(&out, img, &jpegpkg.Options{Quality: 90}); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
 }
