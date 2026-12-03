@@ -7,9 +7,9 @@
 
 name: connect-timelapse
 title: Timelapse
-summary: 'Records a timelapse video of every print: while a printer prints, one frame per interval is saved from the camera snapshots the Connect server records (the server pulls RTSP/HTTP streams itself; this module makes no outbound connections), and at the end the frames become one MP4 via ffmpeg on the server. The "Timelapse" tab on each printer page configures the camera and shows the recordings; a guide page is in the Extensions menu. Keeps the last keep_prints prints.'
+summary: 'Records a timelapse video of every print: while a printer prints, one frame per interval is saved, from the camera pictures Connect records or, for a camera that only streams RTSP such as the Buddy3D camera, from its RTSP stream with ffmpeg on the server. At the end the frames become one MP4 via ffmpeg. The "Timelapse" tab on each printer page sets the picture source and shows the recordings. Keeps the last keep_prints prints.'
 kind: sink
-version: 0.3.1
+version: 0.4.2
 license: MIT
 # The plugin wire major the process half speaks.
 contract_major: 1
@@ -19,17 +19,38 @@ openapi: openapi.json
 # The permissions this module may take as itself. This is the ceiling: the
 # operator approves it at `module add -approve`, which grants the viewer role
 # for `observe` (and read_storage). `observe` reads devices and subscribes to
-# the event stream; `read_storage` reads the stored camera snapshots.
+# the event stream; `read_storage` reads the stored camera snapshots. Taking
+# frames, from Connect's snapshots or from an RTSP source, needs nothing more.
+#
+# The read routes ask access.check whether the *caller* may observe the
+# printer (GET /sources, /status, /timelapses, one timelapse, its video and
+# its frames, /rtsp-sources; listings leave the other printers out, and a
+# stored record of another printer answers as one this module does not hold).
+# `observe` stays here and not under `checks`: the manifest refuses an action
+# named under both keys (sdk/manifest readRequests), and access.check answers
+# about an action of either list.
 permissions:
   - observe
   - read_storage
 
-# The action the module only asks access.check about (from its routes, to
-# authorize a caller's write), without being allowed to take it itself:
-# `operate` on a printer, for the Timelapse tab's source picker and for
-# deleting that printer's timelapses.
+# The actions the module only asks access.check about, without being allowed
+# to take them itself: whether the *caller* may operate a printer, for picking
+# its camera, setting its RTSP picture source and deleting its timelapses.
+# The module itself never operates anything.
 checks:
   - operate
+
+# Outbound connections. For a printer whose picture source is an RTSP address,
+# the process pulls one frame per interval while the printer records, with the
+# server's ffmpeg, from the host a person who may operate that printer typed on
+# its Timelapse tab. `camera_hosts` lists the hosts the operator allows; empty
+# allows the typed host. Nothing else leaves the server.
+egress:
+  - option: camera_hosts
+    from: process
+    ports: [554, 322]
+    why: Take one frame per interval, while a printer records, from the RTSP stream set as that printer's picture source, with the server's ffmpeg.
+    sends: An RTSP session, with the user name and password typed for that camera, to the camera's host.
 
 # The endpoints this instance may publish on. `ready` publishes event type
 # <namespace>/timelapse.ready when one print's video has been assembled.
@@ -66,6 +87,10 @@ options:
     type: int
     default: "8388608"
     summary: Largest camera frame, in bytes, the module will read (the host caps pushed frames at 8 MiB).
+  - key: camera_hosts
+    type: string
+    default: ""
+    summary: Optional comma-separated allowlist of the RTSP camera hosts this module may pull frames from. Empty allows the host typed as a printer's RTSP picture source by a person who may operate that printer. Declared as egress above.
 # The browser half: a tab titled "Timelapse" on every printer's page. The
 # built bundle lives under ui/ in the release.
 ui:

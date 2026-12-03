@@ -86,8 +86,8 @@ core:
 
 Restart the service (`sudo systemctl restart prusa-connect`), reload the
 Extensions page: a "Timelapse" card appears showing version and the permissions
-it asks for (`observe`, `read_storage`; no egress — the module process
-connects nowhere outside Connect). Click install and approve — that writes the declaration and the
+it asks for (`observe`, `read_storage`, and one egress entry: RTSP to the
+cameras set as a printer's picture source). Click install and approve — that writes the declaration and the
 grants (viewer role for `observe`/`read_storage`, plus the data directory) and
 switches the instance on. The release directory is re-read on each listing, so
 dropping a rebuilt release (higher `version`) into the same directory turns
@@ -100,7 +100,7 @@ server is stopped or running):
 
 ```sh
 sudo /var/lib/prusa-connect/bin/prusa-connect \
-  module add github.com/philip-soerensen/connect-local-timelapse@0.3.1 \
+  module add github.com/philip-soerensen/connect-local-timelapse@0.3.2 \
   -config /etc/prusa-connect/config.yaml \
   -from /opt/connect-timelapse-release \
   -approve
@@ -135,7 +135,7 @@ The module's routes are mounted at
   short how-to; everything is configured on the printer's Timelapse tab.
 - Upgrading from 0.1.x: remove a leftover `rtsp_hosts` key from the instance
   config block (Settings → Extensions → Timelapse, or the settings file) —
-  the host refuses a config key the 0.3.1 manifest no longer declares.
+  the host refuses a config key the 0.3.2 manifest no longer declares.
 - **ffmpeg on the server** to assemble the videos: `sudo apt install ffmpeg`.
   (Frames are recorded without it; only the MP4 assembly needs it.)
 - On a printer's page, open the **Timelapse** tab and configure everything
@@ -143,10 +143,12 @@ The module's routes are mounted at
   `rtsp://192.0.2.10/live`, optional), its **snapshot every** cadence
   (e.g. `5s`), plus this printer's **frame every (s)** and **video fps**,
   then **Save camera**. Saving writes the stream URL and cadence
-  through the server's own camera API, so the Connect server pulls the stream
-  and records snapshots locally; the module only copies frames out of those
-  recorded snapshots. No global settings are needed for the camera, and the
-  module declares no egress (its process connects nowhere outside Connect).
+  through the server's own camera API. Connect records the camera's *stills*
+  (`snapshot_every`); it does **not** make stills out of an RTSP stream — the
+  stream only feeds the live view. A camera that only streams RTSP (the
+  Buddy3D camera) therefore needs an **RTSP picture source** on the tab: the
+  module then takes the frames itself with ffmpeg while the printer records
+  (see “Cameras that only stream RTSP” below).
 - Print something. Frames land in
   `/var/lib/prusa-connect/config/config.d/module-data/connect-timelapse/sessions/<id>/frames/`,
   the video in `.../video.mp4`; the tab lists and plays the retained videos.
@@ -188,7 +190,10 @@ sudo /var/lib/prusa-connect/bin/prusa-connect \
 - Page/CLI approval grants org-level `viewer` (`observe` + `read_storage`)
   and the data directory; that is all this module needs. The per-printer
   `operate` it only *asks about* from its tab routes, for the caller — no grant
-  for the module itself is needed.
+  for the module itself is needed. The read routes ask about `observe` for the
+  caller, which the module already holds: whoever opens a printer's Timelapse
+  tab sees that printer's recordings and nobody else's, and a person granted
+  only some printers sees only those in an API listing across printers.
 - The Timelapse tab writes `stream_url` + `snapshot_every` + `snapshot_storage:
   local` through `PUT /api/v1/cameras/{name}`, so the server records snapshots
   of the stream itself and the module captures `camera.snapshot.captured`
@@ -210,15 +215,15 @@ job.settled ──► ffmpeg assembles frames/ → video.mp4 ──► publish
               <namespace>/timelapse.ready ──► prune to the last keep_prints prints
 ```
 
-- The camera is configured entirely on the printer's **Timelapse** tab: pick
-  the camera, optionally set its **stream URL** (e.g.
-  `rtsp://192.0.2.10/live`) and its **snapshot cadence** (`snapshot_every`,
-  e.g. `5s`). Saving writes those through the server's own camera API
-  (`PUT /api/v1/cameras/{name}`), so the Connect server pulls the stream and
-  records snapshots locally (`snapshot_storage: local`) — the module process
-  itself makes **no outbound connections** and declares no egress.
-  Cameras that push photos (`PUT /api/v1/cameras/{id}/snapshot`) or serve an
-  HTTP `snapshot_url` need no stream URL at all.
+- The camera is configured entirely on the printer's **Timelapse** tab. Its
+  **Picture source** is either Connect's pictures of the camera (pick the
+  camera and its `snapshot every`; saving writes `snapshot_every` and
+  `snapshot_storage: local` through `PUT /api/v1/cameras/{name}`, so Connect
+  records the pictures), or an **RTSP address** (e.g.
+  `rtsp://192.0.2.10/live`) that the module pulls one JPEG per frame interval
+  from with the server's ffmpeg, only while the printer records. Cameras that
+  push photos (`PUT /api/v1/cameras/{id}/snapshot`) or serve an HTTP
+  `snapshot_url` use the first; RTSP-only cameras the second.
 - **ffmpeg is required on the server** to assemble the videos
   (`apt install ffmpeg`). Without it, frames are still recorded, but no video
   is produced.
@@ -253,9 +258,23 @@ built-in defaults for printers without a saved row.
 The module asks for `observe` (read devices, subscribe to the event stream)
 and `read_storage` (read stored camera snapshots), and only *asks about*
 `operate` from its routes to authorize a caller's write (e.g. picking the
-camera or deleting a timelapse of a printer the caller may operate). It
-declares **no egress**: the module process connects nowhere outside Prusa
-Connect; the server's own camera component does the stream pulling.
+camera or deleting a timelapse of a printer the caller may operate, or setting
+a printer's RTSP picture source). It never operates anything itself, so
+`operate` is under `checks` only. Its one egress entry is RTSP (ports 554/322)
+from the process to the camera set as a printer's picture source, at the host
+a person who may operate that printer typed, optionally limited by
+`camera_hosts`.
+
+## Cameras that only stream RTSP
+
+Since 0.4.0 a printer can have an **RTSP picture source**. The module pulls one
+JPEG per frame interval from that address with the server's ffmpeg while the
+printer records, and saves it straight into the recording; nothing is handed to
+Connect, so it needs no permission on the printer or the camera. The addresses
+are kept in `rtsp-sources.json` in the module's data directory; a camera that
+refuses the password is not asked again until a new one is saved, and other
+failures back off up to 5 minutes. A printer with an RTSP source ignores
+Connect's snapshots.
 
 ## Events
 

@@ -38,6 +38,18 @@ type app struct {
 	mu       sync.Mutex
 	active   map[string]*activeSession // printer id -> recording session
 	settleMu sync.Mutex                // serializes video assemblies
+	// lastSnap is when a snapshot event of each camera last arrived, so the
+	// tab can say a camera produces no pictures. Guarded by mu.
+	lastSnap map[string]time.Time
+	// lastPath is the stored snapshot last taken for each printer. Connect
+	// announces the same stored picture again while its camera sends no new
+	// one; saving it again would fill a timelapse with one frozen frame.
+	// Guarded by mu.
+	lastPath map[string]string
+
+	// rtsp pulls frames from printers whose picture source is an RTSP
+	// address (feed.go), while they record.
+	rtsp *rtspSources
 }
 
 // activeSession is one in-flight recording: the store row plus the runtime
@@ -48,7 +60,42 @@ type activeSession struct {
 }
 
 func newApp() *app {
-	return &app{active: map[string]*activeSession{}}
+	a := &app{active: map[string]*activeSession{}, lastSnap: map[string]time.Time{}, lastPath: map[string]string{}}
+	a.rtsp = newRTSPSources(rtspHooks{
+		// Frames are wanted only while the printer records.
+		want: func(_ context.Context, printer string) bool {
+			if !a.settings.load().Enabled {
+				return false
+			}
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			_, recording := a.active[printer]
+			return recording
+		},
+		interval: func(printer string) time.Duration { return a.intervalFor(printer) },
+		frame:    func(ctx context.Context, printer string, jpeg []byte) { a.keepFrame(ctx, printer, jpeg, "rtsp") },
+		hosts:    func() []string { return splitHosts(a.settings.load().CameraHosts) },
+	})
+	return a
+}
+
+// lastSnapshotOf answers when a snapshot of the camera last arrived.
+func (a *app) lastSnapshotOf(camera string) (time.Time, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	t, ok := a.lastSnap[camera]
+	return t, ok
+}
+
+// splitHosts reads a comma-separated host list, dropping empty entries.
+func splitHosts(list string) []string {
+	var out []string
+	for _, h := range strings.Split(list, ",") {
+		if h = strings.TrimSpace(h); h != "" {
+			out = append(out, h)
+		}
+	}
+	return out
 }
 
 func (a *app) getStore() *store {
@@ -71,6 +118,7 @@ type heldSettings struct {
 	VideoCRF      *int   `json:"video_crf"`
 	KeepPrints    *int   `json:"keep_prints"`
 	MaxFrameBytes *int64 `json:"max_frame_bytes"`
+	CameraHosts   string `json:"camera_hosts"`
 }
 
 // configure answers plugin.configure. The host sends the manifest's defaults
@@ -89,6 +137,7 @@ func (a *app) configure(ctx context.Context, held heldSettings, dataDir string) 
 	if held.MaxFrameBytes != nil {
 		cfg.MaxFrameBytes = *held.MaxFrameBytes
 	}
+	cfg.CameraHosts = held.CameraHosts
 	if err := cfg.validate(); err != nil {
 		return err
 	}
@@ -103,6 +152,7 @@ func (a *app) configure(ctx context.Context, held heldSettings, dataDir string) 
 		ffmpegPath = p
 	}
 	a.cfgMu.Unlock()
+	a.rtsp.load(dataDir)
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		slog.WarnContext(ctx, "ffmpeg not found; frames will still be recorded but videos cannot be assembled (install ffmpeg on the server)")
 	}
@@ -117,6 +167,7 @@ func (a *app) configure(ctx context.Context, held heldSettings, dataDir string) 
 // retrying a refused or broken subscription after a second.
 func (a *app) watch(ctx context.Context, conn *wirerpc.Conn) {
 	a.conn = conn
+	go a.rtsp.run(ctx)
 	bus := busapi.NewClient(conn)
 	files := storageapi.NewClient(conn)
 	devices := deviceapi.NewClient(conn)
@@ -360,7 +411,7 @@ func (a *app) assembleAndFinish(ctx context.Context, sess session, outcome strin
 		// so instead of a bare "empty": the usual cause is a typo'd name or
 		// a camera the server does not record snapshots of.
 		if src, ok := store.sourceOf(sess.Printer); ok && src.Camera != "" {
-			sess.Error = fmt.Sprintf("no snapshot from camera %q arrived during the print (check the camera name, or that the server records its snapshots: snapshot_every/snapshot_storage)", src.Camera)
+			sess.Error = fmt.Sprintf("no snapshot from camera %q arrived during the print: Connect records a camera's pictures only when its settings carry snapshot_every, and a camera that only streams RTSP (such as the Buddy3D camera) has none: give the printer an RTSP picture source on the Timelapse tab", src.Camera)
 		}
 		slog.InfoContext(ctx, "recording ended with no frames", "printer", sess.Printer, "session", sess.ID)
 	default:
@@ -461,6 +512,14 @@ func (a *app) onSnapshot(ctx context.Context, files *storageapi.Client, snap sna
 			slog.ErrorContext(ctx, "snapshot handling panicked", "panic", r)
 		}
 	}()
+	// Only a new stored picture counts as the camera's last snapshot: one
+	// announced again is the camera sending nothing new.
+	a.mu.Lock()
+	if snap.Path == "" || a.lastPath["camera:"+snap.Camera] != snap.Path {
+		a.lastSnap[snap.Camera] = time.Now()
+		a.lastPath["camera:"+snap.Camera] = snap.Path
+	}
+	a.mu.Unlock()
 	store := a.getStore()
 	if store == nil {
 		return
@@ -482,6 +541,19 @@ func (a *app) onSnapshot(ctx context.Context, files *storageapi.Client, snap sna
 	}
 	if printer == "" {
 		return // cannot attribute the camera to a printer
+	}
+	if a.rtsp.has(printer) {
+		return // that printer's frames come from its RTSP source
+	}
+	a.mu.Lock()
+	repeated := snap.Path != "" && a.lastPath[printer] == snap.Path
+	if !repeated {
+		a.lastPath[printer] = snap.Path
+	}
+	a.mu.Unlock()
+	if repeated {
+		slog.DebugContext(ctx, "the same stored snapshot was announced again; skipping", "printer", printer, "path", snap.Path)
+		return
 	}
 	if src, ok := store.sourceOf(printer); ok {
 		if src.Camera != "" && src.Camera != snap.Camera {
@@ -513,17 +585,27 @@ func (a *app) onSnapshot(ctx context.Context, files *storageapi.Client, snap sna
 		slog.WarnContext(ctx, "a snapshot could not be read", "path", snap.Path, "error", err)
 		return
 	}
+	a.keepFrame(ctx, printer, buf, snap.Camera)
+}
+
+// keepFrame saves one frame into the printer's recording, if it records.
+// from names where it came from, for the log: a camera, or "rtsp".
+func (a *app) keepFrame(ctx context.Context, printer string, jpeg []byte, from string) {
+	store := a.getStore()
+	if store == nil || len(jpeg) == 0 || int64(len(jpeg)) > a.settings.load().MaxFrameBytes {
+		return
+	}
 	a.mu.Lock()
 	act, ok := a.active[printer]
 	a.mu.Unlock()
 	if !ok {
 		return
 	}
-	if _, err := store.saveFrame(act.sess, buf); err != nil {
+	if _, err := store.saveFrame(act.sess, jpeg); err != nil {
 		slog.WarnContext(ctx, "a frame could not be saved", "printer", printer, "error", err)
 		return
 	}
-	slog.DebugContext(ctx, "frame saved from snapshot", "printer", printer, "camera", snap.Camera, "session", act.sess.ID)
+	slog.DebugContext(ctx, "frame saved", "printer", printer, "from", from, "session", act.sess.ID)
 }
 
 // setSource validates and persists the camera input for one printer. An
