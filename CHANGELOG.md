@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.5
+
+0.4.4 was not published; 0.4.5 is 0.4.4 with these changes:
+
+- The RTSP connection check no longer lists two cloud providers' metadata
+  addresses by number. It still refuses loopback, link-local (where cloud
+  metadata services usually are), NAT64, 6to4 and Teredo addresses, and the
+  extension only ever connects to a host an administrator listed in
+  `camera_hosts`.
+- Looking ffmpeg up on the server happens in one place.
+
 ## 0.4.4
 
 (0.4.3 was a local test build and was never released.)

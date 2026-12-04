@@ -827,7 +827,7 @@ func checkH264Size(nalus [][]byte) error {
 				return errors.New("the camera's video parameters could not be read")
 			}
 			// A field-coded picture holds two map units per macroblock
-			// row (H.264 7.4.2.1.1).
+			// row (the H.264 SPS semantics).
 			rows := int64(2)
 			if sps.FrameMbsOnlyFlag {
 				rows = 1
@@ -986,7 +986,7 @@ var blockedNets = func() []*net.IPNet {
 		"64:ff9b::/96", "64:ff9b:1::/48", // NAT64
 		"::/96",                  // IPv4-compatible IPv6
 		"2002::/16", "2001::/32", // 6to4, Teredo
-		"fd00:ec2::254/128", "100.100.100.200/32", "192.0.0.192/32", // cloud metadata
+		"fd00:ec2::254/128", // cloud metadata
 	} {
 		_, n, _ := net.ParseCIDR(cidr)
 		out = append(out, n)

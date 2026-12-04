@@ -9,7 +9,6 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -169,11 +168,9 @@ func (a *app) configure(ctx context.Context, held heldSettings, dataDir string) 
 	a.dataDir = dataDir
 	a.store = store
 	a.cfgMu.Unlock()
-	if p, err := exec.LookPath("ffmpeg"); err == nil {
-		setFFmpegPath(p)
-	}
+	found := resolveFFmpeg()
 	a.rtsp.load(dataDir)
-	if _, err := exec.LookPath("ffmpeg"); err != nil {
+	if !found {
 		slog.WarnContext(ctx, "ffmpeg not found; frames will still be recorded but videos cannot be assembled (install ffmpeg on the server)")
 	}
 	slog.InfoContext(ctx, "configured", "data_dir", dataDir,

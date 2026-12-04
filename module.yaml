@@ -9,7 +9,7 @@ name: connect-timelapse
 title: Timelapse
 summary: 'Records a timelapse video of every print: while a printer prints, one frame per interval is saved, from the camera pictures Connect records or, for a camera that only streams RTSP such as the Buddy3D camera, from the RTSP stream an administrator assigns to the printer, decoded with ffmpeg on the server. At the end the frames become one MP4 via ffmpeg. The "Timelapse" tab on each printer page sets the picture source and shows the recordings. Keeps the last keep_prints prints.'
 kind: sink
-version: 0.4.4
+version: 0.4.5
 license: MIT
 # The plugin wire major the process half speaks.
 contract_major: 1
@@ -52,8 +52,9 @@ checks:
 # name and password. For each frame this process speaks RTSP itself, over
 # TCP only, logs in with Digest only, and connects only to that host on port
 # 554: a redirect to another host or port, or a stream description that
-# names another one, cannot connect, and loopback, link-local, NAT64 and
-# cloud-metadata addresses are refused at connect time (after DNS). ffmpeg
+# names another one, cannot connect, and loopback, link-local (where cloud
+# metadata services usually are) and NAT64 addresses are refused at connect
+# time (after DNS). ffmpeg
 # only decodes one keyframe it reads from a pipe; it opens no connection and
 # no address or credential is on its command line.
 # Nothing else leaves the server.

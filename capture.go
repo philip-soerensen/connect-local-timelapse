@@ -33,6 +33,23 @@ func setFFmpegPath(p string) {
 	ffmpegMu.Unlock()
 }
 
+// resolveFFmpeg looks ffmpeg up on the server's PATH and records it, and
+// reports whether it is there. Every lookup of ffmpeg is in this file.
+func resolveFFmpeg() bool {
+	p, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		return false
+	}
+	setFFmpegPath(p)
+	return true
+}
+
+// ffmpegFound reports whether ffmpeg is where configure found it.
+func ffmpegFound() bool {
+	_, err := exec.LookPath(ffmpegPath())
+	return err == nil
+}
+
 // ffmpegAssemble assembles the session's frames into one H.264 MP4. The
 // frames are named %09d.jpg, so the image2 demuxer reads them in order.
 // yuv420p needs even dimensions, hence the scale filter. The whole run is

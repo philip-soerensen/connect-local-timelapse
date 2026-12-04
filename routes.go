@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -190,7 +189,7 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 	// printers the caller may see, like every other listing here.
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
 		cfg := a.settings.load()
-		_, ffmpegErr := exec.LookPath(ffmpegPath())
+		hasFFmpeg := ffmpegFound()
 		caller := a.callerAccessFor(r)
 		a.mu.Lock()
 		acts := make([]*activeSession, 0, len(a.active))
@@ -222,7 +221,7 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"enabled":   cfg.Enabled,
-			"ffmpeg":    ffmpegErr == nil,
+			"ffmpeg":    hasFFmpeg,
 			"data_dir":  a.getDataDir() != "",
 			"recording": active,
 			"sessions_kept": func() int {

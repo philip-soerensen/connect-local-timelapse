@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "connect-timelapse",
-    "version": "0.4.4",
+    "version": "0.4.5",
     "description": "Routes connect-timelapse serves, relative to its mount /api/v1/modules/<namespace>/. Every read route asks access.check whether the caller may observe the printer the record belongs to, and every camera the record holds frames of. A listing holds only what the caller may see and is refused with 403 when ?printer names another printer; a route that answers with a stored record answers 404 for a record the caller may not see, the same as for an id this module does not hold. Frames are copied from the camera snapshots the Connect server records, or taken from the RTSP stream an administrator assigned to the printer, and saved re-encoded; file routes answer ranged chunks of at most 512 KiB, because one module answer carries at most 1 MiB. Every route but /healthz refuses a request that names no caller (403) before anything is asked or read."
   },
   "paths": {
