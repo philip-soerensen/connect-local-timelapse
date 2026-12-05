@@ -1,10 +1,12 @@
 // Command connect-timelapse is a Prusa Connect Local module (runtime:
 // service) that records a timelapse of every print: while a printer prints,
-// it saves one camera frame every configured interval - pulled from the
-// camera's RTSP stream with the server's ffmpeg, or copied out of the
-// snapshot events the host already stores for pushed/HTTP cameras - and when
-// the print ends it assembles the frames into one MP4 with ffmpeg. The last
-// few prints are kept, configurable in the settings.
+// it saves one camera frame every configured interval, copied out of the
+// camera snapshots the host stores (a Buddy3D camera's through the Buddy3D
+// camera extension). When the print ends the frames are kept, and the
+// Timelapse tab makes one MP4 of them in the browser, with the browser's own
+// video encoder, and may keep it here. Nothing on the server decodes or
+// encodes video, and no other program is run. The last few prints are kept,
+// configurable in the settings.
 //
 // It speaks the plugin wire protocol on stdin/stdout: the host launches it,
 // and it answers plugin.info, plugin.configure, routes.serve and
@@ -27,7 +29,7 @@ import (
 
 const (
 	name    = "connect-timelapse"
-	release = extension.Version("0.4.5")
+	release = extension.Version("0.5.0")
 )
 
 //go:embed openapi.json
@@ -80,7 +82,7 @@ func run() error {
 		return nil, nil
 	}
 	serves[wirerpc.MethodConfigure] = wirerpc.ConfigureGranted(func(ctx context.Context, held heldSettings, grants wirerpc.Grants) error {
-		return app.configure(ctx, held, grants.Data)
+		return app.configure(ctx, held, grants)
 	})
 	serves[routesapi.MethodServe] = routesapi.Serve(app.routes(conn))
 

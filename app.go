@@ -8,11 +8,13 @@ import (
 	jpegpkg "image/jpeg"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prusa3d/prusa-connect/sdk/accessapi"
@@ -49,9 +51,14 @@ type app struct {
 	// Guarded by mu.
 	lastPath map[string]string
 
-	// rtsp pulls frames from printers whose picture source is an RTSP
-	// address (feed.go), while they record.
-	rtsp *rtspSources
+	// videoGrantMiB is the limit the operator approved for the staged route
+	// that keeps a video (video.go), 0 when it is not approved.
+	videoGrantMiB atomic.Int64
+
+	// frameRouteHook runs in the frames route between the first access
+	// decision and looking for the file. It is nil except in the test that
+	// saves a frame of another camera at that moment.
+	frameRouteHook func()
 }
 
 // activeSession is one in-flight recording: the store row plus the runtime
@@ -62,27 +69,11 @@ type activeSession struct {
 }
 
 func newApp() *app {
-	a := &app{active: map[string]*activeSession{}, lastSnap: map[string]time.Time{}, lastPath: map[string]string{}}
-	a.rtsp = newRTSPSources(rtspHooks{
-		// Frames are wanted only while the printer records.
-		want: func(_ context.Context, printer string) bool {
-			if !a.settings.load().Enabled {
-				return false
-			}
-			a.mu.Lock()
-			defer a.mu.Unlock()
-			_, recording := a.active[printer]
-			return recording
-		},
-		// The source pulls at the printer's frame interval; a thinned
-		// recording drops what it does not keep (store.saveFrame), the same
-		// as for Connect's snapshots, so both are thinned once.
-		interval: func(printer string) time.Duration { return a.intervalFor(printer) },
-		frame:    func(ctx context.Context, printer string, jpeg []byte) { a.keepFrame(ctx, printer, jpeg, rtspCamera) },
-		hosts:    func() []string { return splitHosts(a.settings.load().CameraHosts) },
-		streams:  func() []string { return splitHosts(a.settings.load().CameraStreams) },
-	})
-	return a
+	return &app{
+		active:   map[string]*activeSession{},
+		lastSnap: map[string]time.Time{},
+		lastPath: map[string]string{},
+	}
 }
 
 // lastSnapshotOf answers when a snapshot of the camera last arrived.
@@ -91,17 +82,6 @@ func (a *app) lastSnapshotOf(camera string) (time.Time, bool) {
 	defer a.mu.Unlock()
 	t, ok := a.lastSnap[camera]
 	return t, ok
-}
-
-// splitHosts reads a comma-separated host list, dropping empty entries.
-func splitHosts(list string) []string {
-	var out []string
-	for _, h := range strings.Split(list, ",") {
-		if h = strings.TrimSpace(h); h != "" {
-			out = append(out, h)
-		}
-	}
-	return out
 }
 
 func (a *app) getStore() *store {
@@ -118,20 +98,19 @@ func (a *app) getDataDir() string {
 
 // heldSettings is plugin.configure's params: every field is a pointer, so a
 // key the host did not send stays nil and an explicit zero (video_crf: 0 is
-// valid x264) is told apart from an absent one.
+// the best quality) is told apart from an absent one.
 type heldSettings struct {
 	Enabled       *bool  `json:"enabled"`
 	VideoCRF      *int   `json:"video_crf"`
 	KeepPrints    *int   `json:"keep_prints"`
 	MaxFrameBytes *int64 `json:"max_frame_bytes"`
 	MaxFrames     *int   `json:"max_frames"`
-	CameraHosts   string `json:"camera_hosts"`
-	CameraStreams string `json:"camera_streams"`
 }
 
 // configure answers plugin.configure. The host sends the manifest's defaults
 // with the operator's config block merged over them.
-func (a *app) configure(ctx context.Context, held heldSettings, dataDir string) error {
+func (a *app) configure(ctx context.Context, held heldSettings, grants wirerpc.Grants) error {
+	dataDir := grants.Data
 	cfg := defaultConfig()
 	if held.Enabled != nil {
 		cfg.Enabled = *held.Enabled
@@ -148,8 +127,6 @@ func (a *app) configure(ctx context.Context, held heldSettings, dataDir string) 
 	if held.MaxFrames != nil {
 		cfg.MaxFrames = *held.MaxFrames
 	}
-	cfg.CameraHosts = held.CameraHosts
-	cfg.CameraStreams = held.CameraStreams
 	if err := cfg.validate(); err != nil {
 		return err
 	}
@@ -168,12 +145,21 @@ func (a *app) configure(ctx context.Context, held heldSettings, dataDir string) 
 	a.dataDir = dataDir
 	a.store = store
 	a.cfgMu.Unlock()
-	found := resolveFFmpeg()
-	a.rtsp.load(dataDir)
-	if !found {
-		slog.WarnContext(ctx, "ffmpeg not found; frames will still be recorded but videos cannot be assembled (install ffmpeg on the server)")
+	// Keeping the videos browsers make needs the staged route approved.
+	// (The .tmp beside the 0.4.x logins file is deleted with it below.)
+	mib, _ := grants.StagedMiB(http.MethodPut, videoRoutePattern)
+	a.videoGrantMiB.Store(int64(mib))
+	// The RTSP picture source of 0.4.x kept each printer's camera login in
+	// plain text here. Nothing reads it any more, so it is deleted (the
+	// store read it once to tell its recordings apart, legacyRTSPPrinters).
+	if dataDir != "" {
+		for _, name := range []string{legacyRTSPFile, legacyRTSPFile + ".tmp"} {
+			if err := os.Remove(filepath.Join(dataDir, name)); err == nil {
+				slog.InfoContext(ctx, "deleted the camera logins the RTSP picture source of 0.4.x kept", "file", name)
+			}
+		}
 	}
-	slog.InfoContext(ctx, "configured", "data_dir", dataDir,
+	slog.InfoContext(ctx, "configured", "data_dir", dataDir, "keep_videos_mib", mib,
 		"video_crf", cfg.VideoCRF, "keep_prints", cfg.KeepPrints,
 		"default frame_interval_seconds", cfg.FrameIntervalSec, "default video_fps", cfg.VideoFPS)
 	return nil
@@ -184,7 +170,6 @@ func (a *app) configure(ctx context.Context, held heldSettings, dataDir string) 
 // retrying a refused or broken subscription after a second.
 func (a *app) watch(ctx context.Context, conn *wirerpc.Conn) {
 	a.conn = conn
-	go a.rtsp.run(ctx)
 	bus := busapi.NewClient(conn)
 	files := storageapi.NewClient(conn)
 	devices := deviceapi.NewClient(conn)
@@ -235,6 +220,9 @@ func (a *app) seedRunningPrints(ctx context.Context, devices *deviceapi.Client) 
 	}
 	cfg := a.settings.load()
 	running := map[string]*deviceapi.Job{}
+	// unknown are the printers whose jobs could not be read: their
+	// recordings are left as they are, never closed on a guess.
+	unknown := map[string]bool{}
 	offset := 0
 	for {
 		page, err := devices.List(ctx, deviceapi.ListParams{Limit: deviceapi.MaxPageLimit, Offset: offset})
@@ -246,6 +234,7 @@ func (a *app) seedRunningPrints(ctx context.Context, devices *deviceapi.Client) 
 			jobs, err := devices.Jobs(ctx, deviceapi.JobsParams{ID: dev.ID})
 			if err != nil {
 				slog.WarnContext(ctx, "the printer's jobs could not be read", "printer", dev.ID, "error", err)
+				unknown[dev.ID] = true
 				continue
 			}
 			if jobs.Current != nil && jobs.Current.Ended == nil {
@@ -257,17 +246,17 @@ func (a *app) seedRunningPrints(ctx context.Context, devices *deviceapi.Client) 
 			break
 		}
 	}
-	if cfg.Enabled {
-		for printer, job := range running {
-			if _, ok := store.activeSession(printer); !ok {
-				a.startSession(ctx, printer, job.ID, job.DisplayName, job.Path, job.Started)
-			}
-		}
-	}
 	// Stale recordings are settled synchronously here on purpose: no
-	// subscription is open yet, so this delays only the first subscribe.
+	// subscription is open yet, so this delays only the first subscribe. A
+	// recording is stale when its printer prints nothing now, or prints
+	// another job (the job it recorded ended, and another started, while
+	// the module was down).
 	for _, sess := range store.recordingSessions() {
-		if _, isRunning := running[sess.Printer]; !isRunning {
+		if unknown[sess.Printer] {
+			a.attachActive(sess)
+			continue
+		}
+		if job, isRunning := running[sess.Printer]; !isRunning || job.ID != sess.JobID {
 			slog.InfoContext(ctx, "settling a recording left over from a restart", "printer", sess.Printer, "session", sess.ID)
 			a.mu.Lock()
 			if cur, ok := a.active[sess.Printer]; ok && cur.sess.ID == sess.ID {
@@ -277,6 +266,13 @@ func (a *app) seedRunningPrints(ctx context.Context, devices *deviceapi.Client) 
 			a.assembleAndFinish(ctx, sess, event.JobUnknown, time.Now())
 		} else {
 			a.attachActive(sess)
+		}
+	}
+	if cfg.Enabled {
+		for printer, job := range running {
+			if cur, ok := store.activeSession(printer); !ok || cur.JobID != job.ID {
+				a.startSession(ctx, printer, job.ID, job.DisplayName, job.Path, job.Started)
+			}
 		}
 	}
 }
@@ -345,8 +341,7 @@ func (a *app) startSession(ctx context.Context, printer, jobID, displayName, pat
 			return // duplicate started for the print already recording
 		}
 		// A new print preempts the recording one: stop its capture now and
-		// assemble the old session in the background, so this handler never
-		// waits on ffmpeg.
+		// finish the old session in the background.
 		delete(a.active, printer)
 		a.mu.Unlock()
 		slog.WarnContext(ctx, "a print started while another was recording; settling the old one", "printer", printer, "session", old.sess.ID)
@@ -373,7 +368,7 @@ func (a *app) attachActive(sess session) {
 }
 
 // settleEvent handles a job.settled: it stops capture for the matching
-// active session and assembles its video. A settled event for a job that is
+// active session and finishes its record. A settled event for a job that is
 // not the one recording is ignored without touching the active recording.
 func (a *app) settleEvent(ctx context.Context, printer, jobID, outcome string, ended time.Time) {
 	a.mu.Lock()
@@ -387,10 +382,12 @@ func (a *app) settleEvent(ctx context.Context, printer, jobID, outcome string, e
 	a.assembleAndFinish(ctx, act.sess, outcome, ended)
 }
 
-// assembleAndFinish counts the session's frames, assembles the video, updates
-// the record, emits the ready event and prunes old records. It never touches
-// the active map, so it is safe to run in the background while the next print
-// on the same printer records. Assemblies are serialized.
+// assembleAndFinish closes one recording: it renumbers and counts its
+// frames, marks the record done (or empty), emits the ready event and prunes
+// old records. The video is made from the frames afterwards, in the browser
+// of a person who opens the Timelapse tab (video.go): nothing on the server
+// decodes or encodes video. It never touches the active map, so it is safe to
+// run in the background while the next print on the same printer records.
 func (a *app) assembleAndFinish(ctx context.Context, sess session, outcome string, ended time.Time) {
 	store := a.getStore()
 	if store == nil {
@@ -400,7 +397,7 @@ func (a *app) assembleAndFinish(ctx context.Context, sess session, outcome strin
 	// failed, not take the whole module process down.
 	defer func() {
 		if r := recover(); r != nil {
-			slog.ErrorContext(ctx, "assembly panicked", "session", sess.ID, "panic", r)
+			slog.ErrorContext(ctx, "finishing a recording panicked", "session", sess.ID, "panic", r)
 			sess.State = "failed"
 			sess.Error = truncate(fmt.Sprintf("internal panic: %v", r), 500)
 			if st := a.getStore(); st != nil {
@@ -410,32 +407,14 @@ func (a *app) assembleAndFinish(ctx context.Context, sess session, outcome strin
 	}()
 	// No frame still on its way may land in the directory from here on.
 	store.closeForAssembly(sess.ID)
-	// Count the attempt before ffmpeg runs: an assembly the process did not
-	// survive (out of memory) is not tried again at every start.
-	if cur, ok := store.getSession(sess.ID); ok {
-		sess.AssemblyTries = cur.AssemblyTries
-	}
-	sess.AssemblyTries++
-	if err := store.updateSession(sess); err != nil {
-		slog.WarnContext(ctx, "the session record could not be saved", "session", sess.ID, "error", err)
-	}
-	if sess.AssemblyTries > 2 {
-		sess.State = "failed"
-		sess.Outcome, sess.Ended = outcome, ended
-		sess.Error = "the video could not be assembled: the last two attempts did not finish"
-		if err := store.updateSession(sess); err != nil {
-			slog.WarnContext(ctx, "the session record could not be saved", "session", sess.ID, "error", err)
-		}
-		return
-	}
 	a.settleMu.Lock()
 	defer a.settleMu.Unlock()
 	sess.Outcome = outcome
 	sess.Ended = ended
-	// Renumber the frames 1..n: a thinned recording has gaps, and ffmpeg's
-	// image2 input stops at the first one. Then count what is on disk, so
-	// the record matches what ffmpeg reads; fall back to the stored counter
-	// if the directory cannot be read.
+	// Renumber the frames 1..n: a thinned recording has gaps, and the
+	// browser that makes the video asks for 000000001.jpg to n in turn. Then
+	// count what is on disk, so the record matches the files; fall back to
+	// the stored counter if the directory cannot be read.
 	framesDir := filepath.Join(a.getDataDir(), sessionsDir, sess.ID, framesDir)
 	if _, err := compactFrames(framesDir); err != nil && !os.IsNotExist(err) {
 		slog.WarnContext(ctx, "the frames could not be renumbered", "session", sess.ID, "error", err)
@@ -446,34 +425,20 @@ func (a *app) assembleAndFinish(ctx context.Context, sess session, outcome strin
 		frames = sess.Frames
 	}
 	sess.Frames = frames
-	switch sess.Frames {
-	case 0:
+	if sess.Frames == 0 {
 		sess.State = "empty"
 		// If the operator picked a camera and nothing ever matched it, say
-		// so instead of a bare "empty": the usual cause is a typo'd name or
-		// a camera the server does not record snapshots of.
-		if src, ok := store.sourceOf(sess.Printer); ok && src.Camera != "" && !src.CameraChecked && !a.rtsp.has(sess.Printer) {
+		// so instead of a bare "empty".
+		if src, ok := store.sourceOf(sess.Printer); ok && src.Camera != "" && !src.CameraChecked {
 			sess.Error = "no snapshot from the printer's camera arrived during the print. If the camera sends its snapshots without a printer, save this printer's camera again on the Timelapse tab: a source saved by an earlier version takes only snapshots that name this printer"
 		} else if ok && src.Camera != "" {
-			sess.Error = "no snapshot from the printer's camera arrived during the print: Connect records a camera's pictures only when its settings carry snapshot_every, and a camera that only streams RTSP (such as the Buddy3D camera) has none: give the printer an RTSP picture source on the Timelapse tab"
+			sess.Error = "no snapshot from the printer's camera arrived during the print: Connect records a camera's pictures only when its settings carry snapshot every (set it on the Timelapse tab), and a Buddy3D camera sends its pictures only once the Buddy3D camera extension has paired it"
 		}
 		slog.InfoContext(ctx, "recording ended with no frames", "printer", sess.Printer, "session", sess.ID)
-	default:
-		cfg := a.settings.load()
-		out := filepath.Join(a.getDataDir(), sessionsDir, sess.ID, videoFile)
-		if err := ffmpegAssemble(ctx, framesDir, out, a.fpsFor(sess.Printer), cfg.VideoCRF); err != nil {
-			sess.State = "failed"
-			sess.Error = truncate(a.publicError(err), 500)
-			slog.WarnContext(ctx, "the timelapse could not be assembled", "printer", sess.Printer, "session", sess.ID, "error", err)
-		} else if info, err := os.Stat(out); err == nil {
-			sess.State = "done"
-			sess.VideoBytes = info.Size()
-			slog.InfoContext(ctx, "timelapse assembled", "printer", sess.Printer, "session", sess.ID,
-				"frames", sess.Frames, "bytes", sess.VideoBytes, "outcome", outcome)
-		} else {
-			sess.State = "failed"
-			sess.Error = truncate(a.publicError(err), 500)
-		}
+	} else {
+		sess.State = "done"
+		slog.InfoContext(ctx, "recording ended", "printer", sess.Printer, "session", sess.ID,
+			"frames", sess.Frames, "outcome", outcome)
 	}
 	if err := store.updateSession(sess); err != nil {
 		slog.WarnContext(ctx, "the session record could not be saved", "session", sess.ID, "error", err)
@@ -495,8 +460,8 @@ func (a *app) assembleAndFinish(ctx context.Context, sess session, outcome strin
 	store.prune(cfg.KeepPrints)
 }
 
-// minFrameInterval is the shortest capture interval a printer may have: a
-// printer's operator cannot take the RTSP grabs every printer shares.
+// minFrameInterval is the shortest capture interval a printer may have, so
+// one printer's operator cannot fill the disk with frames every second.
 const minFrameInterval = 5
 
 // intervalFor is the capture interval of one printer: the per-printer value
@@ -524,9 +489,11 @@ func (a *app) fpsFor(printer string) int {
 }
 
 // snapReads bounds the in-flight snapshot reads: each allocates up to
-// max_frame_bytes, and one goroutine per snapshot event could otherwise spike
-// the memory budget on many-printer installs.
-var snapReads = make(chan struct{}, 4)
+// max_frame_bytes and holds the slot through the decode and re-encode
+// (keepFrame), which for a 4K picture takes up to about 130 MiB, so one
+// goroutine per snapshot event could otherwise pass the memory budget on
+// many-printer installs.
+var snapReads = make(chan struct{}, 2)
 
 // takeSlot reports whether a frame may be taken now for this printer's
 // session, and if so records the time. One check-and-set under mu, so two
@@ -581,9 +548,6 @@ func (a *app) onSnapshot(ctx context.Context, files *storageapi.Client, snap sna
 
 // snapshotFor saves one stored snapshot into one printer's recording.
 func (a *app) snapshotFor(ctx context.Context, files *storageapi.Client, store *store, cfg config, printer string, snap snapshotEvent) {
-	if a.rtsp.has(printer) {
-		return // that printer's frames come from its RTSP source
-	}
 	a.mu.Lock()
 	repeated := snap.Path != "" && a.lastPath[printer] == snap.Path
 	if !repeated {
@@ -599,10 +563,11 @@ func (a *app) snapshotFor(ctx context.Context, files *storageapi.Client, store *
 			return // another camera of this printer; the operator picked one
 		}
 	}
-	if !a.takeSlot(printer, a.intervalFor(printer)) {
+	// A snapshot this module would not read does not use up the slot.
+	if snap.Bytes <= 0 || snap.Bytes > cfg.MaxFrameBytes {
 		return
 	}
-	if snap.Bytes <= 0 || snap.Bytes > cfg.MaxFrameBytes {
+	if !a.takeSlot(printer, a.intervalFor(printer)) {
 		return
 	}
 	select {
@@ -659,7 +624,7 @@ func printersOfSnapshot(store *store, snap snapshotEvent) []string {
 }
 
 // keepFrame saves one frame into the printer's recording, if it records.
-// from names where it came from, for the log: a camera, or "rtsp".
+// from names the camera it came from.
 func (a *app) keepFrame(ctx context.Context, printer string, jpeg []byte, from string) {
 	store := a.getStore()
 	if store == nil || len(jpeg) < 3 || int64(len(jpeg)) > a.settings.load().MaxFrameBytes {
@@ -728,8 +693,8 @@ func truncate(s string, n int) string {
 
 // reencodeFrame decodes one frame and encodes it again, so what is saved is
 // one JPEG this process made, of a size checked before decoding: whatever
-// else the camera's file held (a second image after the first, which ffmpeg
-// would read, or data after the end) is gone. A small file may declare a
+// else the camera's file held (a second image after the first, which a
+// browser's decoder might read, or data after the end) is gone. A small file may declare a
 // huge picture, which the decoder would try to hold: it is refused first.
 func reencodeFrame(raw []byte) ([]byte, error) {
 	conf, err := jpegpkg.DecodeConfig(bytes.NewReader(raw))

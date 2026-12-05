@@ -25,8 +25,12 @@ import (
 const maxServeChunk = 512 << 10
 
 // maxListItems caps the /timelapses listing so one answer stays under the
-// 1 MiB the host relays.
-const maxListItems = 500
+// 1 MiB the host relays: at most 200 records, each with names cut to
+// maxNameRunes, is well under it.
+const maxListItems = 200
+
+// maxNameRunes caps the print name and path one record shows.
+const maxNameRunes = 200
 
 // readAction is what the caller of a read route must hold on the printer
 // whose frames or video it asks for: observe, the read action of the device
@@ -125,14 +129,15 @@ func (c *callerAccess) maySee(ctx context.Context, printer string) bool {
 // its printer and on every camera it holds frames of. A camera is a device
 // of its own, whose grants an administrator may withdraw apart from the
 // printer's, and its frames are shown only to whom may observe it. Frames of
-// the printer's RTSP source come from the stream the administrator assigned
-// to that printer, so observing the printer covers them.
+// the RTSP source of a 0.4.x recording came from the stream the
+// administrator assigned to that printer, so observing the printer covers
+// them (legacyRTSPCamera, which no camera can be named).
 func (c *callerAccess) maySeeSession(ctx context.Context, sess session) bool {
 	if !c.maySee(ctx, sess.Printer) {
 		return false
 	}
 	for _, cam := range sess.Cameras {
-		if cam != rtspCamera && !c.maySee(ctx, cam) {
+		if cam != legacyRTSPCamera && !c.maySee(ctx, cam) {
 			return false
 		}
 	}
@@ -176,20 +181,19 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 	}
 	mux := http.NewServeMux()
 
-	// The printers' RTSP picture sources (feed.go).
-	a.rtsp.rtspRoutes(mux, func() *accessapi.Client { return a.access })
+	// The videos browsers make of finished recordings (video.go).
+	a.videoRoutes(mux)
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
 
-	// GET /status is the module's overall state: config summary, ffmpeg
-	// presence and the active recordings. The recordings are narrowed to the
+	// GET /status is the module's overall state: config summary and the
+	// active recordings. The recordings are narrowed to the
 	// printers the caller may see, like every other listing here.
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
 		cfg := a.settings.load()
-		hasFFmpeg := ffmpegFound()
 		caller := a.callerAccessFor(r)
 		a.mu.Lock()
 		acts := make([]*activeSession, 0, len(a.active))
@@ -221,7 +225,6 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"enabled":   cfg.Enabled,
-			"ffmpeg":    hasFFmpeg,
 			"data_dir":  a.getDataDir() != "",
 			"recording": active,
 			"sessions_kept": func() int {
@@ -257,8 +260,6 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 	// GET /config answers the effective config for API users.
 	mux.HandleFunc("GET /config", func(w http.ResponseWriter, r *http.Request) {
 		cfg := a.settings.load()
-		// The network's camera addresses are the operator's.
-		cfg.CameraHosts, cfg.CameraStreams = "", ""
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"config":   cfg,
@@ -380,10 +381,22 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 		}
 		out := make([]map[string]any, 0, len(items))
 		for _, s := range items {
-			out = append(out, sessionJSON(s))
+			out = append(out, a.sessionJSON(s))
+		}
+		answer := map[string]any{"items": out, "asked_by": routesapi.PrincipalOf(r)}
+		if printer != "" {
+			// Whether the caller may give this printer's recordings a video
+			// (and delete them): the tab offers to keep the video it makes
+			// only then. The upload routes ask again.
+			answer["can_operate"] = a.canOperate(r, "operate", "device", printer)
+			// The largest video the server keeps of a recording, before the
+			// frame count bounds it further (video.go): 0 when the operator
+			// did not approve the staged route, and the tab then offers the
+			// video as a download only.
+			answer["max_video_bytes"] = min(a.videoGrantMiB.Load(), maxVideoMiB) << 20
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"items": out, "asked_by": routesapi.PrincipalOf(r)})
+		_ = json.NewEncoder(w).Encode(answer)
 	})
 
 	// GET /timelapses/{id} is one record. A record of a printer the caller may
@@ -403,7 +416,7 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(sessionJSON(sess))
+		_ = json.NewEncoder(w).Encode(a.sessionJSON(sess))
 	})
 
 	// DELETE /timelapses/{id} removes one record and its files. The host
@@ -463,28 +476,58 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 			http.Error(w, `{"error":"bad id"}`, http.StatusBadRequest)
 			return
 		}
-		serveFileRanged(w, r, filepath.Join(dir, videoFile), "video/mp4")
+		// The name changes with every kept video: a player that resumes with
+		// If-Range, or the versioned address the tab uses, never mixes
+		// ranges of two videos.
+		w.Header().Set("ETag", `"`+sess.videoName()+`"`)
+		// A date-form If-Range (no quotes) cannot name a video and is
+		// ignored. A tag of another video drops the range: RFC 9110 then
+		// asks for the whole file, which one module answer carries only up
+		// to 512 KiB, so a larger video answers 416 and the player starts
+		// over with a range of the new one.
+		if ir := r.Header.Get("If-Range"); strings.Contains(ir, `"`) && ir != `"`+sess.videoName()+`"` {
+			r.Header.Del("Range")
+		}
+		serveFileRanged(w, r, filepath.Join(dir, sess.videoName()), "video/mp4")
 	})
 
 	// GET /timelapses/{id}/frames/{name} serves one saved frame JPEG, to a
 	// caller that may see the recording (maySeeSession), and answers as a
 	// record this module does not hold when it may not.
+	//
+	// A recording notes a camera before it writes that camera's first frame
+	// (saveFrame), and the record is read again once the file is found, so a
+	// frame of a camera the caller may not observe is never served from a
+	// record read before that camera's first frame arrived.
 	mux.HandleFunc("GET /timelapses/{id}/frames/{name}", func(w http.ResponseWriter, r *http.Request) {
 		store := a.storeOr503(w)
 		if store == nil {
 			return
 		}
+		caller := a.callerAccessFor(r)
 		sess, ok := store.getSession(r.PathValue("id"))
 		if !ok {
 			a.askAnyway(r)
 		}
-		if !ok || !a.callerAccessFor(r).maySeeSession(r.Context(), sess) {
+		if !ok || !caller.maySeeSession(r.Context(), sess) {
 			http.Error(w, `{"error":"no such timelapse"}`, http.StatusNotFound)
 			return
 		}
 		p, err := store.framePath(sess.ID, r.PathValue("name"))
 		if err != nil {
 			http.Error(w, `{"error":"bad name"}`, http.StatusBadRequest)
+			return
+		}
+		if a.frameRouteHook != nil {
+			a.frameRouteHook()
+		}
+		if _, err := os.Stat(p); err != nil {
+			http.Error(w, `{"error":"no such file"}`, http.StatusNotFound)
+			return
+		}
+		again, ok := store.getSession(sess.ID)
+		if !ok || !caller.maySeeSession(r.Context(), again) {
+			http.Error(w, `{"error":"no such timelapse"}`, http.StatusNotFound)
 			return
 		}
 		serveFileRanged(w, r, p, "image/jpeg")
@@ -529,8 +572,11 @@ func (a *app) publicSourceOf(src source, def config) publicSource {
 	return p
 }
 
-// sessionJSON is the API shape of one session record.
-func sessionJSON(s session) map[string]any {
+// sessionJSON is the API shape of one session record. video_fps is the
+// frame rate a video made of it now plays at (the printer's setting), and
+// needs_video says the recording has frames and no video yet: the Timelapse
+// tab makes one in the browser (video.go).
+func (a *app) sessionJSON(s session) map[string]any {
 	m := map[string]any{
 		"id":          s.ID,
 		"printer":     s.Printer,
@@ -540,13 +586,16 @@ func sessionJSON(s session) map[string]any {
 		"started":     s.Started.UTC().Format(time.RFC3339),
 		"video_url":   s.videoURL(),
 		"video_bytes": s.VideoBytes,
+		"video_tag":   s.videoName(),
+		"video_fps":   a.fpsFor(s.Printer),
+		"needs_video": videoAllowed(s) && s.VideoBytes <= 0,
 		"frames_url":  "/timelapses/" + s.ID + "/frames/",
 	}
 	if s.DisplayName != "" {
-		m["display_name"] = s.DisplayName
+		m["display_name"] = truncate(s.DisplayName, maxNameRunes)
 	}
 	if s.Path != "" {
-		m["path"] = s.Path
+		m["path"] = truncate(s.Path, maxNameRunes)
 	}
 	if s.Outcome != "" {
 		m["outcome"] = s.Outcome

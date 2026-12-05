@@ -8,21 +8,17 @@ import (
 // config is the effective settings: the manifest defaults with the operator's
 // config block written over them, delivered on plugin.configure.
 type config struct {
-	Enabled          bool  `json:"enabled"`
-	FrameIntervalSec int   `json:"frame_interval_seconds"`
-	VideoFPS         int   `json:"video_fps"`
-	VideoCRF         int   `json:"video_crf"`
-	KeepPrints       int   `json:"keep_prints"`
-	MaxFrameBytes    int64 `json:"max_frame_bytes"`
+	Enabled          bool `json:"enabled"`
+	FrameIntervalSec int  `json:"frame_interval_seconds"`
+	VideoFPS         int  `json:"video_fps"`
+	// VideoCRF is the video quality on the x264 CRF scale (0 best, 51
+	// worst). The browser that makes the video turns it into a bitrate.
+	VideoCRF      int   `json:"video_crf"`
+	KeepPrints    int   `json:"keep_prints"`
+	MaxFrameBytes int64 `json:"max_frame_bytes"`
 	// MaxFrames caps the frames of one recording; a longer print is thinned
 	// (every other frame dropped, half the rate after) instead of growing.
 	MaxFrames int `json:"max_frames"`
-	// CameraHosts lists the hosts, comma-separated, an RTSP stream may be
-	// on: the egress module.yaml declares. Empty allows none.
-	CameraHosts string `json:"camera_hosts"`
-	// CameraStreams assigns each printer its RTSP stream: comma-separated
-	// <printer-id>=<host>[:554]/<path> entries (feed.go).
-	CameraStreams string `json:"camera_streams"`
 }
 
 func defaultConfig() config {

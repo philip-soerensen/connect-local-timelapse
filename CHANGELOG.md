@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.5.0
+
+**No ffmpeg, no RTSP: the video is made in your browser.** (0.4.4 and 0.4.5
+were never published; their changes are part of this release.)
+
+- **The video is made in the browser.** When a print ends, its frames are
+  kept, and the Timelapse tab offers **Make video**: the browser reads the
+  frames, encodes them with its own video encoder (WebCodecs; H.264, or VP9
+  where a browser has no H.264 encoder) and writes the MP4 itself. The server
+  decodes and encodes no video and runs no other program, so **ffmpeg is no
+  longer needed**. It works in current Chrome, Edge, Safari and Firefox, and
+  in PrusaSlicer 3's built-in browser.
+- **Keeping the video needs the administrator's approval.** A person who may
+  operate the printer keeps the video on the server with
+  `PUT /timelapses/{id}/video`, a staged route: the administrator approves it
+  at install ("Keep the timelapse video a browser made", up to 256 MiB) and
+  the server writes the body to disk. The video is kept only if it reads as
+  the MP4 the tab writes (one H.264 or VP9 video track, no more pictures than
+  the recording has frames, every picture inside the media data; nothing is
+  decoded), and only up to 1 MiB and 512 KiB a frame. Without the approval,
+  or when keeping fails for any reason, the tab downloads the video instead.
+  Someone who may only watch the printer gets it as a download too; a video
+  that was not kept stays on the tab behind a download button. The video's address
+  changes with each kept video, so a player never mixes two of them.
+- **The RTSP picture source is gone.** A Buddy3D camera now sends its
+  pictures to Connect itself through Prusa's **Buddy3D camera** extension,
+  and they reach this extension like any other camera's. The
+  `camera_hosts` and `camera_streams` settings, the RTSP section of the tab
+  and the egress are removed; an update drops the two settings. The camera
+  logins the RTSP source kept are deleted from the data folder. The tab
+  suggests matching *snapshot every* to a Buddy3D camera's picture interval.
+- `video_crf` keeps its scale (0 best, 51 worst); the browser turns it into a
+  bitrate.
+- **A frame of a camera the caller may not see is never served through a
+  race.** A recording notes a camera before it writes that camera's first
+  frame, and the frames route reads the record again once it found the file.
+- **A camera named `rtsp` is a camera like any other.** In a recording made
+  by 0.4.x of a printer that had an RTSP source, that source is kept apart
+  under a marker no camera can be named, and observing the printer still
+  covers it. A 0.4.x recording of a printer whose RTSP source had been
+  removed before the update is shown only to who may see a camera named
+  `rtsp`, which usually means to nobody.
+- After a restart, a recording whose print ended while the module was down
+  is closed even when the printer already prints the next job, and the next
+  job gets a recording of its own. A printer whose jobs cannot be read at
+  that moment keeps its recording as it was.
+- **Needs Prusa Connect 0.1.0-beta.2 or later** (`require: core`), the first
+  that stages an upload to disk.
+- The memory budget is 512 MiB (it was 1024 for ffmpeg), and at most two
+  snapshots are read and re-encoded at once. A snapshot too large to read no
+  longer uses up a frame interval.
+- `GET /status` no longer reports `ffmpeg`. A record carries `video_fps` and
+  `needs_video`, and `GET /timelapses?printer=` answers `can_operate` and
+  `max_video_bytes`. Listings hold at most 200 records, with names cut to 200
+  characters.
+- Recordings of 0.4.x keep their videos; one whose server-side assembly
+  failed can be given a video with **Make video**.
+
 ## 0.4.5
 
 0.4.4 was not published; 0.4.5 is 0.4.4 with these changes:

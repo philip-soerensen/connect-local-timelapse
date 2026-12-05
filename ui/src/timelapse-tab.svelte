@@ -1,6 +1,6 @@
 <script lang="ts">
   import { heldHost } from './host';
-  import RtspSource from './rtsp-source.svelte';
+  import { canEncode, keepVideo, makeVideo, type Progress } from './make-video';
 
   // The Timelapse tab on a printer's page. A device-tab is handed the device
   // id and nothing else.
@@ -30,7 +30,6 @@
   }
   interface Status {
     enabled: boolean;
-    ffmpeg: boolean;
     data_dir: boolean;
     recording: Record<string, { session: string; job_id: string; frames: number; started: string }>;
     sessions_kept: number;
@@ -47,6 +46,11 @@
     ended?: string;
     video_url: string;
     video_bytes: number;
+    // Changes with every kept video; part of the video's address, so a
+    // player never mixes two videos.
+    video_tag: string;
+    video_fps: number;
+    needs_video: boolean;
     frames_url: string;
     error?: string;
   }
@@ -67,6 +71,12 @@
   let settings = $state<Settings | null>(null);
   let status = $state<Status | null>(null);
   let timelapses = $state<Timelapse[]>([]);
+  // Whether the signed-in person may operate this printer: then the video
+  // their browser makes is kept on the server; otherwise it is downloaded.
+  let canOperate = $state(false);
+  // The largest video the server keeps of a recording (0: keeping videos is
+  // not approved there, so a made video is downloaded).
+  let maxVideoBytes = $state(0);
   let source = $state<Source | null>(null);
   let defaults = $state<Defaults>({ frame_interval_seconds: 10, video_fps: 24 });
   let initialized = false;
@@ -118,6 +128,8 @@
     settings = s;
     status = st;
     timelapses = tl?.items ?? [];
+    canOperate = tl?.can_operate === true;
+    maxVideoBytes = Number(tl?.max_video_bytes) || 0;
     source = src?.sources?.[deviceId] ?? null;
     if (src?.defaults) defaults = src.defaults;
     const byName = new Map<string, any>();
@@ -165,13 +177,11 @@
 
   // The camera's snapshot cadence is written through the host's camera API
   // (the signed-in person must be allowed to configure cameras), so Connect
-  // records the pictures this module copies. Its stream is left alone:
-  // Connect makes no pictures out of an RTSP stream, which is what the RTSP
-  // picture source is for. With that source the camera's settings are not
-  // touched at all.
+  // records the pictures this module copies. The rest of the camera's
+  // settings are written back as they were.
   async function saveCameraSettings() {
     const cam = cameras.find((c) => c.name === camName);
-    if (!cam || usingRtsp) return;
+    if (!cam) return;
     const cs = (await hostClient().listCameraSettings({}, hostSignal())).items?.find((x: any) => x.name === camName);
     const config: Record<string, string> = { ...(cs?.config ?? {}) };
     config.printer = deviceId;
@@ -212,7 +222,7 @@
     if (!t.video_url || downloading) return;
     downloading = t.id;
     try {
-      const first = await fetch(`${mount}/timelapses/${encodeURIComponent(t.id)}/video`, {
+      const first = await fetch(`${mount}/timelapses/${encodeURIComponent(t.id)}/video?v=${encodeURIComponent(t.video_tag)}`, {
         headers: { Range: 'bytes=0-0' },
       });
       if (first.status !== 206) throw new Error(`unexpected status ${first.status}`);
@@ -221,7 +231,7 @@
       const parts: BlobPart[] = [await first.blob()];
       let off = 1;
       while (off < total) {
-        const r = await fetch(`${mount}/timelapses/${encodeURIComponent(t.id)}/video`, {
+        const r = await fetch(`${mount}/timelapses/${encodeURIComponent(t.id)}/video?v=${encodeURIComponent(t.video_tag)}`, {
           headers: { Range: `bytes=${off}-${off + 524287}` },
         });
         if (r.status !== 206) throw new Error(`chunk at ${off}: status ${r.status}`);
@@ -242,6 +252,87 @@
     }
   }
 
+  // Making a video: one at a time, in this browser, with a way to stop.
+  let making = $state<string | null>(null);
+  let progress = $state<Progress | null>(null);
+  let stopMaking: AbortController | null = null;
+  const encodes = canEncode();
+
+  // What the server keeps of one recording: the approved limit, and at most
+  // 1 MiB and 512 KiB a frame (video.go videoCap).
+  const keepCap = (t: Timelapse) => (maxVideoBytes > 0 ? Math.min(maxVideoBytes, 1048576 + t.frames * 524288) : 0);
+  const keeps = $derived(canOperate && maxVideoBytes > 0);
+
+  // Videos made in this browser and not kept on the server, by recording:
+  // a button the person clicks saves one, since a download started long
+  // after their click may be blocked. They live as long as the tab.
+  let madeVideos = $state<Record<string, Blob>>({});
+  const videoName = (t: Timelapse) => `${t.display_name || t.job_id.slice(0, 8)}.mp4`;
+  const saveVideo = (t: Timelapse) => {
+    const video = madeVideos[t.id];
+    if (!video) return;
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(video);
+    a.download = videoName(t);
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
+  };
+  const offerDownload = (t: Timelapse, video: Blob) => {
+    madeVideos = { ...madeVideos, [t.id]: video };
+    // Try at once as well; the button stays if the browser does not allow it.
+    saveVideo(t);
+  };
+
+  async function make(t: Timelapse) {
+    if (making || !encodes) return;
+    making = t.id;
+    progress = null;
+    actionError = '';
+    stopMaking = new AbortController();
+    const signal = stopMaking.signal;
+    let video: Blob | null = null;
+    try {
+      video = await makeVideo({
+        mount,
+        id: t.id,
+        frames: t.frames,
+        fps: t.video_fps || videoFps,
+        crf: settings?.video_crf ?? 23,
+        maxBytes: keeps ? keepCap(t) : 0,
+        signal,
+        onProgress: (p) => (progress = p),
+      });
+      if (keeps) {
+        progress = { phase: 'keeping', done: 0, total: video.size };
+        try {
+          await keepVideo(mount, t.id, video, signal);
+        } catch (e: any) {
+          if (e?.name === 'AbortError') throw e;
+          // The video is made: whatever kept the server from keeping it, the
+          // person still gets it.
+          actionError = `the server did not keep the video (${e?.message ?? e}); download it below instead`;
+          offerDownload(t, video);
+        }
+      } else {
+        // Not kept here: hand it to the person instead.
+        offerDownload(t, video);
+      }
+    } catch (e: any) {
+      if (e?.name !== 'AbortError') actionError = `the video could not be made: ${e?.message ?? e}`;
+    } finally {
+      making = null;
+      progress = null;
+      stopMaking = null;
+      await load();
+    }
+  }
+
+  const progressText = (p: Progress | null) => {
+    if (!p) return 'Starting…';
+    if (p.phase === 'keeping') return `Saving on the server (${fmtBytes(p.total)})…`;
+    return `Encoding frame ${p.done} of ${p.total}…`;
+  };
+
   async function remove(id: string) {
     const r = await fetch(`${mount}/timelapses/${encodeURIComponent(id)}`, { method: 'DELETE' });
     if (!r.ok) actionError = `delete refused: ${await r.text()}`;
@@ -251,21 +342,27 @@
   $effect(() => {
     load();
     const t = setInterval(load, 5000);
-    return () => clearInterval(t);
+    return () => {
+      clearInterval(t);
+      stopMaking?.abort();
+    };
   });
 
   const fmtBytes = (n: number) =>
     n > 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MiB` : `${Math.round(n / 1024)} KiB`;
   const fmtTime = (iso: string) => new Date(iso).toLocaleString();
-  const videoSec = (t: Timelapse) =>
-    t.frames > 0 ? `${(t.frames / videoFps).toFixed(1)} s at ${videoFps} fps` : '';
+  const videoSec = (t: Timelapse) => {
+    const fps = t.video_fps || videoFps;
+    return t.frames > 0 ? `${(t.frames / fps).toFixed(1)} s at ${fps} fps` : '';
+  };
   const recording = $derived(status?.recording?.[deviceId] ?? null);
-  let usingRtsp = $state(false);
+  const camType = $derived(cameras.find((c) => c.name === camName)?.type ?? '');
+  const isBuddy3D = $derived(camType.endsWith('/buddy3d'));
   // While recording, a camera whose last picture is older than three frame
   // intervals (at least a minute), or that never sent one a minute into the
   // print, is producing no pictures, and the timelapse will be empty.
   const starved = $derived.by(() => {
-    if (usingRtsp || !recording || !source?.camera) return false;
+    if (!recording || !source?.camera) return false;
     const limit = Math.max(3 * (source.frame_interval_seconds || 10), 60) * 1000;
     const last = source.last_snapshot_at ? Date.parse(source.last_snapshot_at) : 0;
     if (last) return Date.now() - last > limit;
@@ -280,8 +377,11 @@
   {#if !status?.data_dir}
     <p class="err">The module has no writable data directory; the install was not approved with <code>data</code>.</p>
   {/if}
-  {#if status && !status.ffmpeg}
-    <p class="muted">ffmpeg was not found on the server: frames are still recorded, but videos cannot be assembled. Install ffmpeg on the server.</p>
+  {#if !encodes}
+    <p class="muted">
+      This browser cannot make videos (it has no WebCodecs video encoder). Frames are still recorded; open this tab
+      in a current Chrome, Edge, Safari or Firefox, or in PrusaSlicer 3, to make the video.
+    </p>
   {/if}
 
   <div class="row">
@@ -300,12 +400,10 @@
       </span>
     {/if}
     {#if camName}
-      {#if !usingRtsp}
-        <label title="How often Connect records a picture of this camera, e.g. 5s (its snapshot_every setting).">
-          snapshot every
-          <input type="text" bind:value={snapEvery} size="5" />
-        </label>
-      {/if}
+      <label title="How often Connect records a picture of this camera, e.g. 30s (its snapshot_every setting).">
+        snapshot every
+        <input type="text" bind:value={snapEvery} size="5" />
+      </label>
       <label title="Fewest seconds between two saved frames while this printer prints. 0 = default (10 s).">
         frame every (s)
         <input type="number" min="0" max="86400" bind:value={frameInterval} size="5" />
@@ -325,19 +423,26 @@
     </span>
   </div>
 
+  {#if isBuddy3D}
+    <p class="muted">
+      A Buddy3D camera sends a picture every 10 to 254 seconds (30 by default), set over its picture or in the
+      Buddy3D camera extension. Set <em>snapshot every</em> to the same interval, and <em>frame every</em> no
+      shorter: a shorter one repeats nothing, since only new pictures become frames.
+    </p>
+  {/if}
+
   <p class="muted">
-    One frame every {frameInterval} s while a print runs, assembled to
-    {videoFps} fps H.264 when it ends. Keeps the last {settings?.keep_prints ?? 5} prints.
+    One frame every {frameInterval} s while a print runs. When it ends, <strong>Make video</strong> turns the
+    frames into a {videoFps} fps MP4 in this browser{keeps ? ' and keeps it here' : ', and downloads it'}.
+    Keeps the last {settings?.keep_prints ?? 5} prints.
     {#if !settings?.enabled}Recording is switched off.{/if}
   </p>
-
-  <RtspSource {deviceId} when="while the printer records" bind:usingRtsp />
 
   {#if starved}
     <p class="err">
       No picture of camera “{source?.camera}” has arrived {source?.last_snapshot_at ? `since ${fmtTime(source.last_snapshot_at)}` : 'during this print'}:
-      this timelapse stays empty until one does. A camera that only streams RTSP (such as the Buddy3D camera)
-      needs the RTSP picture source; see above.
+      this timelapse stays empty until one does. Check that the camera's <em>snapshot every</em> is set above, and,
+      for a Buddy3D camera, that the Buddy3D camera extension shows it connected.
     </p>
   {/if}
 
@@ -352,9 +457,24 @@
   {#each timelapses as t (t.id)}
     <div class="card">
       {#if t.video_url}
-        <video controls preload="metadata" src={`${mount}/timelapses/${encodeURIComponent(t.id)}/video`}>
+        <video controls preload="metadata" src={`${mount}/timelapses/${encodeURIComponent(t.id)}/video?v=${encodeURIComponent(t.video_tag)}`}>
           <track kind="captions" />
         </video>
+      {:else if t.needs_video}
+        <div class="novideo">
+          {#if making === t.id}
+            <p>{progressText(progress)}</p>
+            <button onclick={() => stopMaking?.abort()}>Stop</button>
+          {:else}
+            <p>{t.frames} frames, no video yet.</p>
+            {#if madeVideos[t.id]}
+              <p><button onclick={() => saveVideo(t)}>Download the video made in this browser</button></p>
+            {/if}
+            <button onclick={() => make(t)} disabled={making !== null || !encodes}>
+              {keeps ? 'Make video' : 'Make and download video'}
+            </button>
+          {/if}
+        </div>
       {:else}
         <div class="novideo">no video{t.error ? `: ${t.error}` : ''}</div>
       {/if}
@@ -370,7 +490,7 @@
               {downloading === t.id ? 'Downloading…' : 'Download'}
             </button>
           {/if}
-          <button onclick={() => remove(t.id)}>Delete</button>
+          {#if canOperate}<button onclick={() => remove(t.id)} disabled={making === t.id}>Delete</button>{/if}
         {/if}
       </div>
     </div>

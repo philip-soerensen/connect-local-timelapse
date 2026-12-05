@@ -7,27 +7,32 @@
 
 name: connect-timelapse
 title: Timelapse
-summary: 'Records a timelapse video of every print: while a printer prints, one frame per interval is saved, from the camera pictures Connect records or, for a camera that only streams RTSP such as the Buddy3D camera, from the RTSP stream an administrator assigns to the printer, decoded with ffmpeg on the server. At the end the frames become one MP4 via ffmpeg. The "Timelapse" tab on each printer page sets the picture source and shows the recordings. Keeps the last keep_prints prints.'
+summary: 'Records a timelapse of every print from the camera pictures Connect records (a Buddy3D camera''s through the Buddy3D camera extension). When the print ends, the Timelapse tab on the printer''s page makes an MP4 of the frames in your browser, with the browser''s own video encoder, and can keep it on the server. Nothing on the server decodes or encodes video, and no other program is run. Keeps the last keep_prints prints of each printer.'
 kind: sink
-version: 0.4.5
+version: 0.5.0
 license: MIT
 # The plugin wire major the process half speaks.
 contract_major: 1
 # The fragment describing the module's routes, relative to its mount.
 openapi: openapi.json
+# The first core that stages a route's body to disk (routes.staged below,
+# ADR-20261120-xys). An older core refuses a manifest with a routes key, so a
+# catalogue does not offer this release to it.
+require:
+  core: ">=0.1.0-beta.2"
 
 # The permissions this module may take as itself. This is the ceiling: the
 # operator approves it at `module add -approve`, which grants the viewer role
 # for `observe` (and read_storage). `observe` reads devices and subscribes to
 # the event stream; `read_storage` reads the stored camera snapshots. Taking
-# frames, from Connect's snapshots or from an RTSP source, needs nothing more.
+# frames needs nothing more.
 #
 # The read routes ask access.check whether the *caller* may observe the
 # printer (GET /sources, /status, /timelapses, one timelapse, its video and
-# its frames, /rtsp-sources), and, for a recording, every camera it holds
-# frames of: a camera is a device of its own. Listings leave out what the
-# caller may not see, and such a stored record answers as one this module
-# does not hold. Every route but /healthz refuses a request with no caller.
+# its frames), and, for a recording, every camera it holds frames of: a
+# camera is a device of its own. Listings leave out what the caller may not
+# see, and such a stored record answers as one this module does not hold.
+# Every route but /healthz refuses a request with no caller.
 # `observe` stays here and not under `checks`: the manifest refuses an action
 # named under both keys (sdk/manifest readRequests), and access.check answers
 # about an action of either list.
@@ -37,54 +42,48 @@ permissions:
 
 # The actions the module only asks access.check about, without being allowed
 # to take them itself: whether the *caller* may operate a printer, for picking
-# its camera, turning its RTSP picture source on or off and deleting its
-# timelapses.
+# its camera, keeping the video the caller's browser made of one of its
+# recordings, and deleting its timelapses.
 # The module itself never operates anything.
 checks:
   - operate
 
-# Outbound connections. For a printer whose picture source is RTSP, the
-# process takes one frame per interval (at least 5 s) while the printer
-# records, from the one stream the administrator assigned to it in
-# `camera_streams` (<printer-id>=<host>/<path> entries), on a host listed in
-# `camera_hosts`. Nobody else picks a host or a path: a person who may
-# operate the printer only turns the source on and types the camera's user
-# name and password. For each frame this process speaks RTSP itself, over
-# TCP only, logs in with Digest only, and connects only to that host on port
-# 554: a redirect to another host or port, or a stream description that
-# names another one, cannot connect, and loopback, link-local (where cloud
-# metadata services usually are) and NAT64 addresses are refused at connect
-# time (after DNS). ffmpeg
-# only decodes one keyframe it reads from a pipe; it opens no connection and
-# no address or credential is on its command line.
-# Nothing else leaves the server.
-egress:
-  - option: camera_hosts
-    from: process
-    ports: [554]
-    why: Take one frame per interval, while a printer records, from the RTSP stream camera_streams assigns to that printer, on a host listed here; one connection, no redirect followed.
-    sends: An RTSP session, with a Digest login made from the user name and password typed for that printer's camera, to the camera's host.
+# No egress: the process connects to nothing. Frames are read from the
+# server's own storages through the host, and the browser half talks only to
+# this module's mount on the server that served the page.
 
 # The endpoints this instance may publish on. `ready` publishes event type
-# <namespace>/timelapse.ready when one print's video has been assembled. The
+# <namespace>/timelapse.ready when a print's recording ends with frames. The
 # host delivers a module's events to every viewer of the module, whatever
 # printers they may see, so the event names no printer, print, record or
-# time: it only says that a timelapse is ready. The records are read from GET
-# /timelapses, which checks the caller.
+# time: it only says that a recording is ready to become a video. The records
+# are read from GET /timelapses, which checks the caller.
 events:
   ready: timelapse.ready
 
-# A writable directory for the saved frames and assembled videos (granted at
-# install), and a memory budget: ffmpeg runs as a child process when a video
-# is assembled, and its memory counts toward the budget. Every saved frame is
+# A writable directory for the saved frames and the videos browsers made
+# (granted at install; the staged route needs it too), and a memory budget. Every saved frame is decoded and
 # re-encoded by the module after its size is checked (at most 4096 pixels a
-# side, 4096 by 2160 in all), and assembly fits each picture inside 1920 by
-# 1080 with one decoder thread: measured, 4K landscape frames take ffmpeg
-# about 300 MB and portrait ones about 170 MB. An RTSP grab of an ordinary
-# 4K keyframe takes ffmpeg about 110 to 200 MB, and at most two run at once.
+# side, 4096 by 2160 in all), which takes up to about 130 MiB for a 4K
+# picture, and at most two run at once. Nothing else decodes or encodes
+# anything here: the video is made in the browser.
 needs:
   data: true
-  memory_mib: 1024
+  memory_mib: 512
+
+# The one route that takes a large body: the video a person's browser made of
+# a finished recording (video.go). The host writes the body into staged/ of
+# the data folder, up to the limit the operator approves at install (and may
+# change later), and the module keeps it only if the caller may operate the
+# printer and see the recording, the file reads as the MP4 the Timelapse tab
+# writes, and it is no larger than the recording's frames can make. Without
+# the approval nothing is kept, and the tab offers the video as a download.
+routes:
+  staged:
+    - method: PUT
+      path: /timelapses/{id}/video
+      max_mib: 256
+      title: Keep the timelapse video a browser made
 
 # The settings, with defaults. The host sends the result on plugin.configure
 # before any other call; the operator overrides keys in the instance's
@@ -93,15 +92,15 @@ options:
   - key: enabled
     type: bool
     default: "true"
-    summary: Master switch. When false, no frames are saved and no videos are assembled.
+    summary: Master switch. When false, no frames are saved.
   - key: video_crf
     type: int
     default: "23"
-    summary: x264 constant quality (0 lossless .. 51 worst). 23 is the x264 default; lower is bigger and better.
+    summary: Video quality, on the x264 CRF scale (0 best .. 51 worst; 23 is the usual default, lower is bigger and better). The browser that makes the video turns it into a bitrate, and keeps every video under 256 MiB.
   - key: keep_prints
     type: int
     default: "5"
-    summary: How many finished prints are kept for each printer, frames and video included (1 to 50). A printer's older records are deleted when a new one of it is assembled.
+    summary: How many finished prints are kept for each printer, frames and video included (1 to 50). A printer's older records are deleted when a new one of it ends.
   - key: max_frame_bytes
     type: int
     default: "8388608"
@@ -110,14 +109,6 @@ options:
     type: int
     default: "3600"
     summary: Most frames one recording keeps (100 to 20000). A print that reaches it is thinned instead of growing - every other frame is dropped and the capture rate halves, again each time the limit is reached - so the timelapse still covers the whole print and the disk use stays bounded.
-  - key: camera_hosts
-    type: string
-    default: ""
-    summary: "The hosts RTSP cameras may be on, comma-separated host names or IP addresses: the egress declared above. A stream in camera_streams must be on one of them; empty (the default) allows none."
-  - key: camera_streams
-    type: string
-    default: ""
-    summary: "Assigns each printer its RTSP stream: comma-separated <printer-id>=<host>/<path> entries, such as <printer-id>=192.168.1.100/live for a Buddy3D camera, on port 554 (or <host>:554), with no user name or password (the printer's operator types those on its Timelapse tab). The host must be in camera_hosts. A printer's frames come only from the stream assigned to it, so its operator cannot use another printer's camera; a printer with none (the default) has no RTSP source."
 # The browser half: a tab titled "Timelapse" on every printer's page. The
 # built bundle lives under ui/ in the release.
 ui:

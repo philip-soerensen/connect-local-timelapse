@@ -517,7 +517,7 @@ func TestReadRoutesDenyWithoutCaller(t *testing.T) {
 	f.access.allowed["printer-a"] = true
 	sess := f.sessions["printer-a"][0]
 
-	for _, target := range []string{"/timelapses/" + sess.ID, "/timelapses", "/status", "/settings", "/config", "/sources", "/rtsp-sources"} {
+	for _, target := range []string{"/timelapses/" + sess.ID, "/timelapses", "/status", "/settings", "/config", "/sources"} {
 		if rec := f.do(t, target, ""); rec.Code != http.StatusForbidden {
 			t.Errorf("%s for no caller: code %d, want 403", target, rec.Code)
 		}
@@ -621,9 +621,10 @@ func TestSourcesHideCameraActivity(t *testing.T) {
 }
 
 // TestRecordsNeedTheirCameras: a recording is shown only to a caller who may
-// observe its printer and every camera it holds frames of; frames of the
-// printer's RTSP source need the printer alone, and a recording whose
-// cameras are not known is shown to nobody.
+// observe its printer and every camera it holds frames of; a camera named
+// "rtsp" is a camera like any other, frames of the RTSP source of a 0.4.x
+// recording need the printer alone, and a recording whose cameras are not
+// known is shown to nobody.
 func TestRecordsNeedTheirCameras(t *testing.T) {
 	f := newReadFixture(t)
 	f.access.allowed["printer-a"] = true
@@ -652,11 +653,11 @@ func TestRecordsNeedTheirCameras(t *testing.T) {
 		}
 		return got
 	}
-	mine, theirs, rtsp := mk("cam-mine"), mk("cam-mine", "cam-theirs"), mk(rtspCamera)
+	mine, theirs, rtsp := mk("cam-mine"), mk("cam-mine", "cam-theirs"), mk("rtsp")
 	for _, c := range []struct {
 		sess session
 		want int
-	}{{mine, http.StatusOK}, {theirs, http.StatusNotFound}, {rtsp, http.StatusOK}} {
+	}{{mine, http.StatusOK}, {theirs, http.StatusNotFound}, {rtsp, http.StatusNotFound}} {
 		for _, target := range []string{"/timelapses/" + c.sess.ID, "/timelapses/" + c.sess.ID + "/video", "/timelapses/" + c.sess.ID + "/frames/000000001.jpg"} {
 			if rec := f.do(t, target, "user:ada"); rec.Code != c.want && !(c.want == http.StatusOK && rec.Code == http.StatusPartialContent) {
 				t.Errorf("%s (cameras %v): %d, want %d", target, c.sess.Cameras, rec.Code, c.want)
@@ -664,7 +665,7 @@ func TestRecordsNeedTheirCameras(t *testing.T) {
 		}
 	}
 	rec := f.do(t, "/timelapses", "user:ada")
-	if strings.Contains(rec.Body.String(), theirs.ID) || !strings.Contains(rec.Body.String(), mine.ID) || !strings.Contains(rec.Body.String(), rtsp.ID) {
+	if strings.Contains(rec.Body.String(), theirs.ID) || !strings.Contains(rec.Body.String(), mine.ID) || strings.Contains(rec.Body.String(), rtsp.ID) {
 		t.Errorf("the listing does not follow the cameras: %s", rec.Body.String())
 	}
 	if rec := f.doMethod(t, http.MethodDelete, "/timelapses/"+theirs.ID, "user:ada"); rec.Code != http.StatusNotFound {
@@ -687,11 +688,98 @@ func TestRecordsNeedTheirCameras(t *testing.T) {
 	if f.app.callerAccessFor(moduleRequest(t, http.MethodGet, "/", "user:ada")).maySeeSession(context.Background(), old) {
 		t.Error("a recording of unknown cameras is shown")
 	}
+
+	// 0.4.x recordings: printer-a had an RTSP source (rtsp-sources.json
+	// lists it), so its "rtsp" camera becomes the legacy marker, which
+	// observing the printer covers; printer-b had none, so its "rtsp" is a
+	// camera of that name, checked like any camera. Both are written back as
+	// schema 2, so a later read does not convert again.
+	v1 := `[{"id":"000010_rt","seq":10,"printer":"printer-a","job_id":"rt","state":"done","frames":2,"started":"2026-01-01T00:00:00Z","cameras":["rtsp","cam-mine"]},` +
+		`{"id":"000011_cam","seq":11,"printer":"printer-b","job_id":"cam","state":"done","frames":2,"started":"2026-01-01T00:00:00Z","cameras":["rtsp"]}]`
+	dir2 := t.TempDir()
+	for _, id := range []string{"000010_rt", "000011_cam"} {
+		if err := os.MkdirAll(filepath.Join(dir2, sessionsDir, id), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir2, sessionsFile), []byte(v1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir2, legacyRTSPFile), []byte(`[{"printer":"printer-a","user":"u","password":"p"}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st2 := newStore(dir2)
+	up, ok := st2.getSession("000010_rt")
+	if !ok || !slices.Equal(up.Cameras, []string{legacyRTSPCamera, "cam-mine"}) || up.Schema != sessionSchema {
+		t.Fatalf("a 0.4.x RTSP recording reads as %+v", up)
+	}
+	if !f.app.callerAccessFor(moduleRequest(t, http.MethodGet, "/", "user:ada")).maySeeSession(context.Background(), up) {
+		t.Error("a 0.4.x RTSP recording is hidden from a caller who may see its printer and camera")
+	}
+	named, ok := st2.getSession("000011_cam")
+	if !ok || !slices.Equal(named.Cameras, []string{"rtsp"}) {
+		t.Fatalf("a 0.4.x recording of a camera named rtsp reads as %+v", named)
+	}
+	f.access.allowed["printer-b"] = true
+	if f.app.callerAccessFor(moduleRequest(t, http.MethodGet, "/", "user:ada")).maySeeSession(context.Background(), named) {
+		t.Error("a camera named rtsp is shown without the camera check")
+	}
+	raw, _ := os.ReadFile(filepath.Join(dir2, sessionsFile))
+	if strings.Count(string(raw), `"schema":2`) != 2 {
+		t.Errorf("the upgraded records were not written back: %s", raw)
+	}
+}
+
+// TestFrameNotesItsCameraFirst: the record names a frame's camera before
+// the frame's file exists, so the frames route, which reads the record
+// again once it found the file, never serves the first frame of a camera
+// the caller may not see.
+func TestFrameNotesItsCameraFirst(t *testing.T) {
+	f := newReadFixture(t)
+	f.access.allowed["printer-a"] = true
+	sess, err := f.store.addSession("printer-a", "job", "print", "", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Before any frame: the record names no camera, and there is no file.
+	if rec := f.do(t, "/timelapses/"+sess.ID+"/frames/000000001.jpg", "user:ada"); rec.Code != http.StatusNotFound {
+		t.Fatalf("a frame that does not exist yet: %d", rec.Code)
+	}
+	// The race: the route read the record (no camera yet) and allowed it,
+	// then the first frame of a hidden camera lands before the route looks
+	// for the file. The route must read the record again.
+	f.app.frameRouteHook = func() {
+		f.app.frameRouteHook = nil
+		if _, err := f.store.saveFrame(sess, []byte{0xFF, 0xD8, 0}, "cam-hidden"); err != nil {
+			t.Error(err)
+		}
+	}
+	if rec := f.do(t, "/timelapses/"+sess.ID+"/frames/000000001.jpg", "user:ada"); rec.Code != http.StatusNotFound {
+		t.Fatalf("the first frame of a hidden camera, saved during the request: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := f.do(t, "/timelapses/"+sess.ID+"/frames/000000001.jpg", "user:ada"); rec.Code != http.StatusNotFound {
+		t.Fatalf("the first frame of a hidden camera: %d %s", rec.Code, rec.Body.String())
+	}
+	f.access.allowed["cam-hidden"] = true
+	if rec := f.do(t, "/timelapses/"+sess.ID+"/frames/000000001.jpg", "user:ada"); rec.Code != http.StatusOK {
+		t.Fatalf("the frame of a camera the caller may see: %d", rec.Code)
+	}
+	// A camera whose frame could not be written is still noted:
+	// the record is written before the file.
+	if err := os.Chmod(filepath.Join(f.dir, sessionsDir, sess.ID, framesDir), 0o500); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.saveFrame(sess, []byte{0xFF, 0xD8, 1}, "cam-other"); err == nil {
+		t.Skip("the frames directory is writable anyway (running as root)")
+	}
+	_ = os.Chmod(filepath.Join(f.dir, sessionsDir, sess.ID, framesDir), 0o700)
+	if got, _ := f.store.getSession(sess.ID); !slices.Contains(got.Cameras, "cam-other") {
+		t.Errorf("a camera is noted only after its frame is written: %v", got.Cameras)
+	}
 }
 
 // TestSourceIntervalFloor: a printer's frame interval is 0 (the default) or
-// at least minFrameInterval, so one printer cannot take the RTSP grabs every
-// printer shares.
+// at least minFrameInterval, so one printer cannot fill the disk with frames.
 func TestSourceIntervalFloor(t *testing.T) {
 	f := newReadFixture(t)
 	f.access.operates = map[string]bool{"printer-a": true}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net/http"
 	"os"
 	"testing"
 
@@ -71,6 +72,29 @@ func TestManifestParses(t *testing.T) {
 		t.Errorf("ui contributes pages %+v, want exactly [{Path: guide}]", m.UI.Contributes.Pages)
 	} else {
 		t.Logf("page: %+v", m.UI.Contributes.Pages[0])
+	}
+}
+
+// TestStagedVideoRoute pins the one staged route to the pattern the code
+// reads its grant under (video.go), and its limit to what the code keeps.
+func TestStagedVideoRoute(t *testing.T) {
+	raw, err := os.ReadFile("module.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := manifest.Parse("module.yaml", raw, yaml.Unmarshal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Routes.Staged) != 1 || len(m.Routes.Public) != 0 {
+		t.Fatalf("routes %+v, want exactly one staged route and no public one", m.Routes)
+	}
+	r := m.Routes.Staged[0]
+	if r.Method != http.MethodPut || r.Path != videoRoutePattern || r.MaxMiB != maxVideoMiB || r.Title == "" {
+		t.Errorf("staged route %+v, want PUT %s up to %d MiB with a title", r, videoRoutePattern, maxVideoMiB)
+	}
+	if !m.Needs.Data {
+		t.Error("a staged route needs needs.data")
 	}
 }
 

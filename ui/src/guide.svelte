@@ -1,8 +1,6 @@
 <script lang="ts">
   // The "Timelapse guide" page in the left-hand Extensions menu. A page takes
-  // no props; it is static instructions, kept minimal on purpose, plus the
-  // suggested RTSP settings (stream-hints.svelte).
-  import StreamHints from './stream-hints.svelte';
+  // no props; it is static instructions, kept minimal on purpose.
 </script>
 
 <div class="guide">
@@ -14,53 +12,46 @@
     slop. There may be bugs.
   </blockquote>
 
-  <h2>1. Open the tab</h2>
+  <h2>1. Give the printer a camera</h2>
   <p>
-    Go to any printer's page in Prusa Connect and open the <strong>Timelapse</strong> tab.
-    Everything about timelapses lives there.
+    The extension makes its frames out of the pictures Connect records of a printer's camera. Add the camera on
+    the printer's <strong>Cameras</strong> tab. A <strong>Buddy3D camera</strong> is added as the type
+    <em>Buddy3D camera</em> and paired through the <strong>Buddy3D camera</strong> extension (Settings,
+    Extensions); once it is connected, its pictures arrive like any other camera's. Cameras that serve a snapshot
+    image or push their pictures work the same way.
   </p>
 
-  <h2>2. Configure the camera</h2>
-  <p>On the Timelapse tab:</p>
+  <h2>2. Configure the Timelapse tab</h2>
+  <p>Open the printer's <strong>Timelapse</strong> tab and:</p>
   <ul>
     <li>pick the printer's <strong>camera</strong> from the dropdown,</li>
-    <li>if it only streams RTSP (such as the Buddy3D camera), have an administrator assign the printer its stream on the extension's settings (Settings, Extensions): an entry <code>&lt;printer-id&gt;=&lt;camera host&gt;/&lt;path&gt;</code> in <code>camera_streams</code> (e.g. <code>&lt;printer-id&gt;=192.168.1.100/live</code>; the RTSP form on the tab shows it ready to copy) and the camera host in <code>camera_hosts</code>. Then set <strong>Picture source</strong> to <strong>RTSP stream</strong>, type the camera's user name and password (both empty for the Buddy3D camera, with its local stream switched on in the Prusa app) and click <strong>Save picture source</strong> — the module then takes the frames itself while the printer records. Connect makes no pictures out of an RTSP stream by itself;</li>
-    <li>for any other camera, set <strong>snapshot every</strong> (e.g. <code>5s</code>) — how often Connect records a picture of it,</li>
-    <li>set <strong>frame every (s)</strong> and <strong>video fps</strong> — how often frames are captured during a print and the frame rate of the final video,</li>
+    <li>set <strong>snapshot every</strong> — how often Connect records a picture of it (for a Buddy3D camera, the
+      same interval the camera sends its pictures at: 30 s unless you changed it),</li>
+    <li>set <strong>frame every (s)</strong> and <strong>video fps</strong> — how often frames are kept during a
+      print, and the frame rate of the video,</li>
     <li>click <strong>Save camera</strong>.</li>
   </ul>
+  <p class="muted">While a print records, the tab warns when no picture arrives.</p>
+
+  <h2>3. Print, then make the video</h2>
+  <p>
+    While a print runs, the tab shows a red <strong>● recording print …</strong> line with the live frame count.
+    When the print ends, the recording shows <strong>Make video</strong>: your browser reads the frames, encodes
+    them into an MP4 with its own video encoder, and, if you may operate the printer, keeps the video on the
+    server so everyone who may see the printer can play it. Someone who may only watch the printer gets the video
+    as a download instead. Nothing on the server encodes video, so the server needs no extra software.
+  </p>
   <p class="muted">
-    Cameras that push photos or serve a single snapshot image need neither the RTSP source nor
-    ffmpeg for pictures. While a print records, the tab warns when no picture arrives, and the RTSP
-    source shows when it took its last frame or why it could not.
-  </p>
-
-  <h3>RTSP streams: what the administrator sets</h3>
-  <p>
-    Which stream a printer's frames come from is an administrator's choice, made once on the extension's settings
-    (Settings, Extensions, Timelapse):
-  </p>
-  <ul>
-    <li><code>camera_hosts</code>: the camera hosts, e.g. <code>192.168.1.100</code>;</li>
-    <li><code>camera_streams</code>: one <code>&lt;printer-id&gt;=&lt;host&gt;/&lt;path&gt;</code> entry per printer, e.g.
-      <code>&lt;printer-id&gt;=192.168.1.100/live</code>.</li>
-  </ul>
-  <p>Several entries are separated by commas. No user name or password goes there: it is typed on the printer's tab.</p>
-  <StreamHints />
-
-  <h2>3. Print and watch</h2>
-  <p>
-    While a print runs, the tab shows a red <strong>● recording print …</strong> line with the
-    live frame count. When the print ends, the frames are assembled into one MP4
-    (this needs <code>ffmpeg</code> installed on the server).
+    Making the video needs a browser with WebCodecs: a current Chrome, Edge, Safari or Firefox, or PrusaSlicer 3.
+    Keep the tab open until it is done; a long print takes a minute or two.
   </p>
 
   <h2>4. Get the timelapse</h2>
   <p>
-    Finished prints appear under <strong>Recordings</strong>. Play the video right in the page,
-    or use <strong>Download</strong> to save the MP4 to your computer. <strong>Delete</strong>
-    removes a recording. Only the last few prints are kept (the <code>keep_prints</code>
-    setting); older ones are removed automatically.
+    Finished prints appear under <strong>Recordings</strong>. Play the video right in the page, or use
+    <strong>Download</strong> to save the MP4 to your computer. <strong>Delete</strong> removes a recording. Only
+    the last few prints of each printer are kept (the <code>keep_prints</code> setting); older ones are removed
+    automatically.
   </p>
 </div>
 

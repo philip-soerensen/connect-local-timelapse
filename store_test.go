@@ -39,7 +39,7 @@ func TestStoreSessionLifecycleAndPrune(t *testing.T) {
 		ids = append(ids, sess.ID)
 	}
 	// A failed write must not advance the numbering: the next frame reuses
-	// the slot, so ffmpeg's %09d pattern never sees a gap.
+	// the slot, so the numbers never repeat.
 	s2 := newStore(dir)
 	live, err := s2.addSession("printer-2", "job-gapless", "", "", time.Now())
 	if err != nil {
@@ -143,7 +143,7 @@ func TestSourcePublicFillsDefaults(t *testing.T) {
 
 // TestFramesAreCappedByThinning: a recording never holds more than
 // max_frames frames, thinning only deletes (gaps are closed by compactFrames
-// right before ffmpeg), the first frame is always kept, and a closed
+// when the recording ends), the first frame is always kept, and a closed
 // recording takes no more frames.
 func TestFramesAreCappedByThinning(t *testing.T) {
 	st := newStore(t.TempDir())
@@ -190,7 +190,7 @@ func TestFramesAreCappedByThinning(t *testing.T) {
 	entries, _ := os.ReadDir(dir)
 	for i, e := range entries {
 		if want := fmt.Sprintf("%09d.jpg", i+1); e.Name() != want {
-			t.Fatalf("frame %d is %s, want %s (ffmpeg needs a gapless sequence)", i, e.Name(), want)
+			t.Fatalf("frame %d is %s, want %s (the browser asks for 1..n in turn)", i, e.Name(), want)
 		}
 	}
 	first, err := os.ReadFile(filepath.Join(dir, "000000001.jpg"))
@@ -256,7 +256,7 @@ func TestPruneIsPerPrinter(t *testing.T) {
 }
 
 // TestReencodeFrame: a saved frame is one JPEG this process made. A small
-// image followed by a huge one (which ffmpeg would decode) comes out as the
+// image followed by a huge one (which a decoder might read) comes out as the
 // small one alone, and a header declaring a huge picture is refused before
 // decoding.
 func TestReencodeFrame(t *testing.T) {
